@@ -7,6 +7,8 @@ total on-target time to requested time, cross-matches epoch targets to the maste
 overlap checks, and writes a markdown log alongside the JSONs.
 """
 
+from __future__ import annotations
+
 import argparse
 import ast
 import glob
@@ -19,8 +21,15 @@ import traceback
 from contextlib import contextmanager
 from typing import Dict, List, Sequence
 
-import numpy as np
-import pandas as p
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
+    import pandas as p
+except ImportError:
+    p = None
 
 
 def redtext(mystr: str) -> str:
@@ -36,6 +45,25 @@ def bred(mystr: str) -> str:
 def bblue(mystr: str) -> str:
     """Format a string in bold blue for informative messages."""
     return f"\x1B[1m\x1b[94m{mystr}\x1b[0m\x1B[0m"
+
+
+def _require_runtime_dependencies() -> None:
+    """Exit with a clear message if required third-party packages are unavailable."""
+    missing = []
+    if np is None:
+        missing.append("numpy")
+    if p is None:
+        missing.append("pandas")
+    if missing:
+        print(
+            redtext(
+                "Missing required Python package(s): "
+                + ", ".join(missing)
+                + ". Install them to run the audit."
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def split_string(mystring: str, split_character: str) -> List[str]:
@@ -218,6 +246,145 @@ def _categorise_target(tags: Sequence[str]) -> str:
     if "target" in tags:
         return "target"
     return "other"
+
+
+BPCAL_TAGS = {"bpcal", "bandpass"}
+POLCAL_TAGS = {"polcal", "polarisation", "polarization"}
+
+
+def _source_alias_tokens(name: str) -> set[str]:
+    """Return normalized name variants for matching calibrator aliases."""
+    text = str(name or "").strip()
+    if not text:
+        return set()
+    tokens = set()
+    for fragment in text.split("|"):
+        token = re.sub(r"[^a-z0-9]", "", fragment.lower())
+        if token:
+            tokens.add(token)
+    full_token = re.sub(r"[^a-z0-9]", "", text.lower())
+    if full_token:
+        tokens.add(full_token)
+    return tokens
+
+
+def _alias_token_set(*names: str) -> set[str]:
+    """Build a normalized alias set from one or more source names."""
+    aliases: set[str] = set()
+    for name in names:
+        aliases.update(_source_alias_tokens(name))
+    return aliases
+
+
+POLCAL_REFERENCE_ALIASES = {
+    "3C286": _alias_token_set("3C286", "J1331+3030"),
+    "3C138": _alias_token_set("3C138", "J0521+1638"),
+}
+BPCAL_REFERENCE_ALIASES = {
+    "J0408-6545": _alias_token_set("J0408-6545", "0408-658"),
+    "J1939-6342": _alias_token_set("J1939-6342", "1934-638"),
+}
+
+
+def _merge_epoch_target_entries(targets: Sequence[dict]) -> List[dict]:
+    """Merge repeated epoch targets that share at least one source-name alias."""
+    merged: List[dict] = []
+    for entry in targets or []:
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            continue
+        aliases = _source_alias_tokens(name)
+        tags = set(_normalise_tags(entry.get("tags")))
+        existing = next((item for item in merged if item["aliases"] & aliases), None)
+        if existing:
+            existing["aliases"].update(aliases)
+            existing["tags"].update(tags)
+            if len(name) < len(existing["name"]):
+                existing["name"] = name
+        else:
+            merged.append({"name": name, "aliases": aliases, "tags": tags})
+    return merged
+
+
+def _matching_reference_labels(
+    aliases: set[str], reference_aliases: Dict[str, set[str]]
+) -> List[str]:
+    """Return the reference labels matched by a set of normalized aliases."""
+    return [
+        label
+        for label, ref_aliases in reference_aliases.items()
+        if aliases & ref_aliases
+    ]
+
+
+def _format_presence(labels: Sequence[str]) -> str:
+    """Return a yes/no string that optionally lists matched labels."""
+    return f"yes ({', '.join(labels)})" if labels else "no"
+
+
+def _format_separation_for_summary(arcsec: float) -> str:
+    """Format a separation in arcsec, arcmin, or degrees for summary output."""
+    if arcsec >= 3600.0:
+        return f"{arcsec / 3600.0:.3f} deg"
+    if arcsec >= 60.0:
+        return f"{arcsec / 60.0:.3f} arcmin"
+    return f'{arcsec:.3f}"'
+
+
+def _collect_calibrator_tag_alerts(epoch_data: Sequence[dict]) -> Dict[str, List[dict]]:
+    """Collect summary-ready alerts for unexpected POLcal/BPcal source tags."""
+    unexpected_polcals: List[dict] = []
+    unexpected_bpcals: List[dict] = []
+
+    for epoch in epoch_data:
+        fname = os.path.basename(epoch["file"])
+        merged_targets = _merge_epoch_target_entries(epoch.get("targets", []))
+        present_pol_refs = sorted(
+            label
+            for label, ref_aliases in POLCAL_REFERENCE_ALIASES.items()
+            if any(item["aliases"] & ref_aliases for item in merged_targets)
+        )
+
+        for item in merged_targets:
+            name = item["name"]
+            aliases = item["aliases"]
+            tags = item["tags"]
+            pol_matches = _matching_reference_labels(aliases, POLCAL_REFERENCE_ALIASES)
+            bp_matches = _matching_reference_labels(aliases, BPCAL_REFERENCE_ALIASES)
+
+            if POLCAL_TAGS & tags and not pol_matches:
+                unexpected_polcals.append(
+                    {
+                        "epoch": fname,
+                        "source": name,
+                        "known_polcals_present": present_pol_refs,
+                    }
+                )
+
+            if BPCAL_TAGS & tags and not bp_matches:
+                unexpected_bpcals.append(
+                    {
+                        "epoch": fname,
+                        "source": name,
+                        "known_polcals_present": present_pol_refs,
+                        "source_also_tagged_polcal": bool(POLCAL_TAGS & tags),
+                    }
+                )
+
+    return {
+        "unexpected_polcals": unexpected_polcals,
+        "unexpected_bpcals": unexpected_bpcals,
+    }
+
+
+def _print_quality_check_summary(label: str, failed_epochs: Sequence[str]) -> None:
+    """Print a quality-check count and, when needed, the failing epoch file names."""
+    line = f" - {label:<28}: {len(failed_epochs)}"
+    if failed_epochs:
+        print(bred(line))
+        print(bred(f"   Epochs: {', '.join(sorted(failed_epochs))}"))
+    else:
+        print(line)
 
 
 def _load_epoch_json(path: str) -> dict:
@@ -461,7 +628,7 @@ def CheckSources(
             printer = bblue if info["sep_arcsec"] <= 5.0 else redtext
             print(printer(base_str))
     else:
-        print(bred("\nNo matched epoch/master source pairs to report separations."))
+        print(bblue("\nNo matched epoch/master source pairs to report separations."))
 
     print(f"\n\n{'+' * 30}")
     print("Minimum separations between matched sources and their best epoch counterpart:")
@@ -693,6 +860,7 @@ def GetProjDuration(
     epoch_files: Sequence[str],
     proj_description: str = "",
     show_targ_scans: bool = False,
+    show_all_scans: bool = False,
     name_column: str = "",
     ra_column: str = "",
     dec_column: str = "",
@@ -705,6 +873,7 @@ def GetProjDuration(
         epoch_files: sequence of JSON paths containing OPT simulation data.
         proj_description: optional string to override the derived proposal_id.
         show_targ_scans: when True, prints each target scan duration encountered.
+        show_all_scans: when True, prints every target/calibrator scan in log order.
         name_column/ra_column/dec_column: optional overrides for master CSV columns.
     """
     if not epoch_files:
@@ -745,9 +914,9 @@ def GetProjDuration(
     lst_span_records: List[dict] = []
     epoch_science_targets: Dict[str, set] = {}
     target_band_seconds: Dict[str, Dict[str, float]] = {}
-    gaincal_duration_fail_epochs = 0
-    gaincal_bracket_fail_epochs = 0
-    first_bpcal_fail_epochs = 0
+    gaincal_duration_fail_epoch_files: List[str] = []
+    gaincal_bracket_fail_epoch_files: List[str] = []
+    first_bpcal_fail_epoch_files: List[str] = []
     mandatory_night_true_epochs = 0
     avoid_sunrise_true_epochs = 0
     night_constraint_epochs = 0
@@ -772,7 +941,7 @@ def GetProjDuration(
         gain_lookup = _build_coord_lookup(epoch["targets"], "gaincal")
         separation_reported = False
         bracketing_reported = False
-        bp_pol_header_printed = False
+        scan_sequence_header_printed = False
         epoch_endline = ""
         name_category_lookup = _build_category_lookup(epoch["targets"])
         first_tracked_info = _find_first_tracked_source(epoch["simulation_lines"], name_category_lookup)
@@ -882,9 +1051,6 @@ def GetProjDuration(
                 if gcals and not separation_reported:
                     _print_closest_gaincal_separations(targs, gcals, target_lookup, gain_lookup)
                     separation_reported = True
-                if not bp_pol_header_printed:
-                    print("\n BP & POL cal Scan sequence:")
-                    bp_pol_header_printed = True
             if "GAIN calibrators are" in line:
                 gcals = _safe_literal_list(line.split("GAIN calibrators are", 1)[1])
                 print(f" Gaincals names list : {gcals}")
@@ -896,9 +1062,6 @@ def GetProjDuration(
                 if targs and not separation_reported:
                     _print_closest_gaincal_separations(targs, gcals, target_lookup, gain_lookup)
                     separation_reported = True
-                if not bp_pol_header_printed:
-                    # print("\n BP & POL cal Scan sequence:")
-                    bp_pol_header_printed = True
             if "BP calibrators are" in line:
                 bpcals = _safe_literal_list(line.split("BP calibrators are", 1)[1])
                 print(f" BPcals names list : {bpcals}")
@@ -907,24 +1070,34 @@ def GetProjDuration(
                 print(f" POLcals names list : {pcals}")
             
             if "Resetting all noise diodes to" in line:
-                epoch_endline = (bblue(f"\nNB: Epoch sim END: {line.replace('Resetting all noise diodes to', '').split('-', 1)[-1].split('\"off\"')[0]}"))
+                epoch_end_text = (
+                    line.replace("Resetting all noise diodes to", "")
+                    .split("-", 1)[-1]
+                    .split('"off"')[0]
+                )
+                epoch_endline = bblue(f"\nNB: Epoch sim END: {epoch_end_text}")
+            scan_labels: List[str] = []
             for gc in gcals:
                 dur = _extract_tracked_duration(line, gc)
                 if dur:
                     gscans.append(dur)
-            
+                    if show_all_scans and "Gaincal" not in scan_labels:
+                        scan_labels.append("Gaincal")
+
             for pc in pcals:
                 dur = _extract_tracked_duration(line, pc)
                 if dur:
                     pscans.append(dur)
-                    print(f" - POLcal scan: {line}")
                     pol_scan_times.append(current_time)
+                    if show_all_scans and "POLcal" not in scan_labels:
+                        scan_labels.append("POLcal")
             for bc in bpcals:
                 dur = _extract_tracked_duration(line, bc)
                 if dur:
                     bpscans.append(dur)
                     bp_scan_times.append(current_time)
-                    print(f" - BPcal scan : {line}")
+                    if show_all_scans and "BPcal" not in scan_labels:
+                        scan_labels.append("BPcal")
             for tgt in targs:
                 if "observed for" in line and tgt in line:
                     tt = _extract_observed_duration(line, tgt)
@@ -940,8 +1113,15 @@ def GetProjDuration(
                     lsc.append(dur)
                     tgt_entry = target_band_seconds.setdefault(tgt, {})
                     tgt_entry[band_label] = tgt_entry.get(band_label, 0.0) + dur
+                    if show_all_scans and "Target" not in scan_labels:
+                        scan_labels.append("Target")
                     if show_targ_scans:
                         print(f"\t > {tgt} scan {sci} length: {dur/60.:.1f} min")
+            if show_all_scans and scan_labels:
+                if not scan_sequence_header_printed:
+                    print("\n Target & calibrator scan sequence:")
+                    scan_sequence_header_printed = True
+                print(f" - {'/'.join(scan_labels)} scan: {line}")
 
             match = re.search(r"Tracked .+ for ([\d.]+) seconds", line)
             if match:
@@ -1011,11 +1191,11 @@ def GetProjDuration(
         all_pol_scans.extend(pscans)
         band_durations[band_label] = band_durations.get(band_label, 0.0) + epoch_duration_hr
         if epoch_gaincal_duration_ok is not True:
-            gaincal_duration_fail_epochs += 1
+            gaincal_duration_fail_epoch_files.append(fname)
         if epoch_bracketing_ok is not True:
-            gaincal_bracket_fail_epochs += 1
+            gaincal_bracket_fail_epoch_files.append(fname)
         if epoch_first_bpcal_ok is not True:
-            first_bpcal_fail_epochs += 1
+            first_bpcal_fail_epoch_files.append(fname)
         for entry in epoch.get("targets", []):
             if "target" in entry.get("tags", []):
                 name = str(entry.get("name", "")).strip()
@@ -1084,7 +1264,7 @@ def GetProjDuration(
         if not found_overlap:
             print(bblue("  No qualifying rising/setting or same-band pairs with matching targets found."))
 
-    print(bred(f"\n{'*' * 50}"))
+    print(bblue(f"\n{'*' * 50}"))
     
     if len(lsc_arr):
         print(
@@ -1115,9 +1295,9 @@ def GetProjDuration(
             )
         )
 
-    print(bred(f"\n**** TOTAL time on target for all epochs: {Tth} hrs"))
-    print(bred(f"**** TOTAL PROJECT TIME                 : {Tmm/60.:.1f} Hrs "))
-    print(bred(f"**** TOTAL PROJECT TIME - 25% overheads : {(Tmm/60.)/(1.25):.1f} Hrs "))
+    print(bblue(f"\n**** TOTAL time on target for all epochs: {Tth} hrs"))
+    print(bblue(f"**** TOTAL PROJECT TIME                 : {Tmm/60.:.1f} Hrs "))
+    print(bblue(f"**** TOTAL PROJECT TIME - 25% overheads : {(Tmm/60.)/(1.25):.1f} Hrs "))
     requested_seconds = _sum_requested_time(master_csv)
     observed_seconds = Tth * 3600.0
     if requested_seconds is not None:
@@ -1132,7 +1312,7 @@ def GetProjDuration(
             print(bred(f" Requested vs simulated mismatch: {diff_hours:+.3f} hrs"))
     else:
         print(bred("\nRequested on-target time could not be computed from master CSV."))
-    print(bred(f"{'*' * 50}\n"))
+    print(bblue(f"{'*' * 50}\n"))
     if band_durations:
         print(bblue("Time per instrument band:"))
         for band, hours in sorted(band_durations.items()):
@@ -1156,6 +1336,7 @@ def GetProjDuration(
             ratag0="RA",
             dectag0="DEC",
         )
+    calibrator_tag_alerts = _collect_calibrator_tag_alerts(epoch_data)
 
     if len(epoch_files) > 1:
         total_project_hours = Tmm / 60.0
@@ -1184,9 +1365,45 @@ def GetProjDuration(
         print(f" - Total project time           : {total_project_hours:.3f}")
         print(f" - Project time minus 25% ovhds : {(total_project_hours/1.25):.3f}")
         print("\nQuality checks (epoch counts):")
-        print(f" - Gaincal duration failures   : {gaincal_duration_fail_epochs}")
-        print(f" - Gaincal bracketing failures : {gaincal_bracket_fail_epochs}")
-        print(f" - BPcal-first failures        : {first_bpcal_fail_epochs}")
+        _print_quality_check_summary("Gaincal duration failures", gaincal_duration_fail_epoch_files)
+        _print_quality_check_summary("Gaincal bracketing failures", gaincal_bracket_fail_epoch_files)
+        _print_quality_check_summary("BPcal-first failures", first_bpcal_fail_epoch_files)
+        print("\nCalibrator tag checks:")
+        unexpected_polcals = calibrator_tag_alerts.get("unexpected_polcals", [])
+        unexpected_bpcals = calibrator_tag_alerts.get("unexpected_bpcals", [])
+        if unexpected_polcals:
+            print(
+                bred(
+                    " - Unexpected POLcal tags "
+                    "(not 3C286/J1331+3030 or 3C138/J0521+1638):"
+                )
+            )
+            for alert in unexpected_polcals:
+                print(
+                    bred(
+                        f"   {alert['epoch']}: {alert['source']}; contains 3C286/3C138: "
+                        f"{_format_presence(alert['known_polcals_present'])}"
+                    )
+                )
+        else:
+            print(" - Unexpected POLcal tags: 0")
+        if unexpected_bpcals:
+            print(
+                bred(
+                    " - Unexpected BPcal tags "
+                    "(not J0408-6545/0408-658 or J1939-6342/1934-638):"
+                )
+            )
+            for alert in unexpected_bpcals:
+                print(
+                    bred(
+                        f"   {alert['epoch']}: {alert['source']}; contains 3C286/3C138: "
+                        f"{_format_presence(alert['known_polcals_present'])}; same source tagged polcal: "
+                        f"{'yes' if alert['source_also_tagged_polcal'] else 'no'}"
+                    )
+                )
+        else:
+            print(" - Unexpected BPcal tags: 0")
         print("\nNight constraint counts:")
         print(f" - mandatory_night_obs=True    : {mandatory_night_true_epochs}")
         print(f" - avoid_sunrise_sunset=True   : {avoid_sunrise_true_epochs}")
@@ -1216,10 +1433,15 @@ def GetProjDuration(
                         f"-> {min_pair['master_name']} (master) = {min_pair['sep_arcsec']:.3f}\""
                 )
             if max_pair:
-                print(
-                        f" - Farthest: {max_pair['epoch_name']} (epoch {max_pair['epoch_file']}) "
-                        f"-> {max_pair['master_name']} (master) = {max_pair['sep_arcsec']:.3f}\""
-                    )
+                farthest_msg = (
+                    f" - Farthest: {max_pair['epoch_name']} (epoch {max_pair['epoch_file']}) "
+                    f"-> {max_pair['master_name']} (master) = "
+                    f"{_format_separation_for_summary(max_pair['sep_arcsec'])}"
+                )
+                if max_pair["sep_arcsec"] > 5.0:
+                    print(bred(farthest_msg))
+                else:
+                    print(farthest_msg)
         if band_durations:
             print("\nBand breakdown:")
             for band in sorted(band_durations.keys()):
@@ -1396,6 +1618,12 @@ def parse_args():
         help="Print individual science target scan lengths.",
     )
     parser.add_argument(
+        "--show-all-scans",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Print each target and calibrator scan in simulation-log order.",
+    )
+    parser.add_argument(
         "--name-column",
         default="",
         help="Override the master CSV column that stores source names.",
@@ -1416,6 +1644,7 @@ def parse_args():
 def main():
     """Entry point that parses CLI arguments and executes the audit."""
     args = parse_args()
+    _require_runtime_dependencies()
     epoch_files = _expand_patterns(args.epoch_json)
     if not epoch_files:
         print(redtext("No epoch JSON files available after glob expansion."), file=sys.stderr)
@@ -1425,12 +1654,13 @@ def main():
     with _tee_stdout(log_path):
         print(bblue(f"Logging output to: {log_path}"))
         if len({os.path.dirname(os.path.abspath(f)) or "." for f in epoch_files}) > 1:
-            print(redtext("Note: epoch JSON files span multiple directories; log placed with the first directory."))
+            print(bblue("Note: epoch JSON files span multiple directories; log placed with the first directory."))
         GetProjDuration(
             master_csv=args.master_csv,
             epoch_files=epoch_files,
             proj_description=args.proj_description,
             show_targ_scans=args.show_target_scans,
+            show_all_scans=args.show_all_scans,
             name_column=args.name_column,
             ra_column=args.ra_column,
             dec_column=args.dec_column,
