@@ -84,26 +84,32 @@ def separation_radec(RA1, Dec1, RA2, Dec2, print_sep: bool = False):
     from astropy import units as u
     from astropy.coordinates import SkyCoord
 
-    try:
-        c1 = SkyCoord(RA1 * u.deg, Dec1 * u.deg, frame="icrs")
-        c2 = SkyCoord(RA2 * u.deg, Dec2 * u.deg, frame="icrs")
-    except Exception:
+    def _skycoord(ra_value, dec_value):
         try:
-            RA1s = split_string(str(RA1), ":")
-            Dec1s = split_string(str(Dec1), ":")
-            RA2s = split_string(str(RA2), ":")
-            Dec2s = split_string(str(Dec2), ":")
-
-            RA1 = f"{RA1s[0]}h{RA1s[1]}m{RA1s[2]}s"
-            RA2 = f"{RA2s[0]}h{RA2s[1]}m{RA2s[2]}s"
-            Dec1 = f"{Dec1s[0]}d{Dec1s[1]}m{Dec1s[2]}s"
-            Dec2 = f"{Dec2s[0]}d{Dec2s[1]}m{Dec2s[2]}s"
-
-            c1 = SkyCoord(RA1, Dec1, frame="icrs")
-            c2 = SkyCoord(RA2, Dec2, frame="icrs")
+            return SkyCoord(float(ra_value) * u.deg, float(dec_value) * u.deg, frame="icrs")
         except Exception:
-            traceback.print_exc()
-            return (np.nan, np.nan)
+            pass
+
+        ra_text = str(ra_value).strip()
+        dec_text = str(dec_value).strip()
+        try:
+            return SkyCoord(ra_text, dec_text, unit=(u.hourangle, u.deg), frame="icrs")
+        except Exception:
+            ra_parts = split_string(ra_text, ":")
+            dec_parts = split_string(dec_text, ":")
+            if len(ra_parts) < 3 or len(dec_parts) < 3:
+                raise
+
+            ra_hms = f"{ra_parts[0]}h{ra_parts[1]}m{ra_parts[2]}s"
+            dec_dms = f"{dec_parts[0]}d{dec_parts[1]}m{dec_parts[2]}s"
+            return SkyCoord(ra_hms, dec_dms, frame="icrs")
+
+    try:
+        c1 = _skycoord(RA1, Dec1)
+        c2 = _skycoord(RA2, Dec2)
+    except Exception:
+        traceback.print_exc()
+        return (np.nan, np.nan)
     try:
         sepd = c1.separation(c2).deg
         sepa = c1.separation(c2).arcsecond
@@ -879,6 +885,7 @@ def GetProjDuration(
     if not epoch_files:
         raise ValueError("No epoch JSON files were provided.")
 
+    master_csv_available = bool(master_csv and os.path.isfile(master_csv))
     epoch_data = [_load_epoch_json(f) for f in epoch_files]
     project_ids = {d.get("proposal_id") for d in epoch_data if d.get("proposal_id")}
 
@@ -890,6 +897,8 @@ def GetProjDuration(
 
     print(f"\n\n{'#' * 30}\nPROJECT: {proj_description}")
     print(f"{'#' * 30}\n")
+    if not master_csv_available:
+        print(bblue("No master CSV supplied; skipping master-catalogue checks."))
 
     instrument_keys = [
         "product",
@@ -1298,7 +1307,7 @@ def GetProjDuration(
     print(bblue(f"\n**** TOTAL time on target for all epochs: {Tth} hrs"))
     print(bblue(f"**** TOTAL PROJECT TIME                 : {Tmm/60.:.1f} Hrs "))
     print(bblue(f"**** TOTAL PROJECT TIME - 25% overheads : {(Tmm/60.)/(1.25):.1f} Hrs "))
-    requested_seconds = _sum_requested_time(master_csv)
+    requested_seconds = _sum_requested_time(master_csv) if master_csv_available else None
     observed_seconds = Tth * 3600.0
     if requested_seconds is not None:
         req_hours = requested_seconds / 3600.0
@@ -1310,6 +1319,8 @@ def GetProjDuration(
             print(bblue(" Requested on-target time matches the simulated total (within 0.001 hr)."))
         else:
             print(bred(f" Requested vs simulated mismatch: {diff_hours:+.3f} hrs"))
+    elif not master_csv_available:
+        print(bblue("\nRequested vs simulated on-target time skipped: no master CSV available."))
     else:
         print(bred("\nRequested on-target time could not be computed from master CSV."))
     print(bblue(f"{'*' * 50}\n"))
@@ -1320,22 +1331,25 @@ def GetProjDuration(
 
     epoch_target_map = {epoch["file"]: epoch["targets"] for epoch in epoch_data}
     source_check_result = {}
-    try:
-        source_check_result = CheckSources(
-            csv0=master_csv,
-            epoch_targets=epoch_target_map,
-            ntag0=name_column,
-            ratag0=ra_column,
-            dectag0=dec_column,
-        )
-    except KeyError:
-        source_check_result = CheckSources(
-            csv0=master_csv,
-            epoch_targets=epoch_target_map,
-            ntag0="Name",
-            ratag0="RA",
-            dectag0="DEC",
-        )
+    if master_csv_available:
+        try:
+            source_check_result = CheckSources(
+                csv0=master_csv,
+                epoch_targets=epoch_target_map,
+                ntag0=name_column,
+                ratag0=ra_column,
+                dectag0=dec_column,
+            )
+        except KeyError:
+            source_check_result = CheckSources(
+                csv0=master_csv,
+                epoch_targets=epoch_target_map,
+                ntag0="Name",
+                ratag0="RA",
+                dectag0="DEC",
+            )
+    else:
+        print(bblue("Target/master catalogue cross-match checks skipped: no master CSV available."))
     calibrator_tag_alerts = _collect_calibrator_tag_alerts(epoch_data)
 
     if len(epoch_files) > 1:
@@ -1421,6 +1435,8 @@ def GetProjDuration(
                 print(bblue(" Requested on-target time matches the simulated total (within 0.001 hr)."))
             else:
                 print(bred(f" Requested vs simulated mismatch: {diff_hours:+.3f} hrs"))
+        elif not master_csv_available:
+            print(bblue("\nRequested vs simulated on-target time skipped: no master CSV available."))
         else:
             print(bred("\nRequested on-target time could not be computed from master CSV."))
         if crossmatch_extremes:
@@ -1505,7 +1521,9 @@ def GetProjDuration(
                         print("   No other epochs share science targets with this shortest-LST epoch.")
             else:
                 print("\nLST span coverage: no valid LST start/end values available.")
-        if unmatched_count:
+        if not master_csv_available:
+            print("\nEpoch targets missing from master catalogue: skipped (no master CSV available).")
+        elif unmatched_count:
             print(
                 f"\nEpoch targets missing from master catalogue: {unmatched_count} "
                 "(see detailed listing above)."
@@ -1599,7 +1617,9 @@ def parse_args():
         description="Audit OPT JSON epoch files and compare to a proposal target list.",
     )
     parser.add_argument(
-        "--master-csv", required=True, help="Proposal catalogue CSV file (master target list)."
+        "--master-csv",
+        default="",
+        help="Optional proposal catalogue CSV file (master target list).",
     )
     parser.add_argument(
         "--epoch-json",
@@ -1645,6 +1665,9 @@ def main():
     """Entry point that parses CLI arguments and executes the audit."""
     args = parse_args()
     _require_runtime_dependencies()
+    if args.master_csv and not os.path.isfile(args.master_csv):
+        print(redtext(f"Warning: master CSV '{args.master_csv}' does not exist."), file=sys.stderr)
+        sys.exit(1)
     epoch_files = _expand_patterns(args.epoch_json)
     if not epoch_files:
         print(redtext("No epoch JSON files available after glob expansion."), file=sys.stderr)
