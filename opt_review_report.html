@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OPT scheduling block review</title>
+<style>
+:root{color-scheme:light;--ink:#182c41;--muted:#4d6275;--line:#d6e0e8;--ground:#f1f5f8;--white:#fff;--blue:#225c8a;--teal:#027b70;--amber:#945617;--rose:#a53156}
+*{box-sizing:border-box} body{margin:0;background:var(--ground);color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+a{color:#145281;text-underline-offset:3px} h1,h2,h3,p{margin:0} h1{font-size:clamp(1.8rem,4vw,2.7rem);line-height:1.15;overflow-wrap:anywhere}
+h2{font-size:1.35rem;line-height:1.25} h3{font-size:1rem;margin:16px 0 8px}
+.masthead{background:#122b40;color:#fff;padding:35px 24px 25px} .masthead p{color:#bbcbd9;margin-top:8px}
+.shell{max-width:1370px;margin:auto} .sections{background:#e6eef4;border-bottom:1px solid var(--line);padding:0 24px}
+.sections .shell{display:flex;gap:4px 20px;flex-wrap:wrap} .sections a{padding:10px 0;font-size:.88rem;font-weight:650;text-decoration:none}
+.sections a:hover{text-decoration:underline} main{padding:20px 24px 42px} section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:0 0 18px;scroll-margin-top:14px;min-width:0}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin:0 0 18px}
+.kpi{background:#fff;border:1px solid var(--line);border-radius:10px;padding:11px 14px;display:flex;flex-direction:column}
+.kpi strong{font-size:1.36rem;letter-spacing:-.025em;font-variant-numeric:tabular-nums} .kpi span,.hint,.status,.chart-note{color:var(--muted);font-size:.88rem}
+.hint{margin-top:4px}.status,.chart-note{margin:8px 0}.notice{padding:8px 12px;background:#fff5e5;border:1px solid #ebd5ac;border-radius:6px;color:#694512;margin:0 0 16px}
+.notice p+p{margin-top:4px} .controls{display:flex;align-items:end;flex-wrap:wrap;gap:10px 14px;margin:14px 0 9px}
+label{display:flex;flex-direction:column;gap:3px;font-size:.82rem;font-weight:690;max-width:100%}
+label.check{flex-direction:row;align-items:center;min-height:36px}
+select,input[type=search]{min-height:36px;border:1px solid #a9bac8;border-radius:6px;background:white;padding:5px 9px;color:var(--ink);font:inherit;max-width:100%}
+select{width:auto;max-width:min(440px,79vw)} :focus-visible{outline:3px solid #b1571a;outline-offset:2px}
+.chart{overflow:auto;border:1px solid var(--line);border-radius:8px;background:#fbfdff}
+.chart svg{display:block;width:100%;min-width:700px} .chart-scroll{max-height:520px}
+svg text{font-family:system-ui,sans-serif;font-size:12px;fill:var(--muted);font-variant-numeric:tabular-nums}
+svg .strong{fill:var(--ink);font-weight:650} svg .grid{stroke:#dbe5ec;stroke-width:1} svg .axis{stroke:#8197a9;stroke-width:1}
+svg [data-tip]{cursor:help} svg .selectable{cursor:pointer}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--muted);margin:8px 0;font-size:.83rem}
+.legend span{display:inline-flex;align-items:center;gap:5px} .swatch{display:inline-block;width:12px;height:8px;border-radius:2px}
+.table-wrap{overflow:auto;max-height:400px;border:1px solid var(--line);border-radius:7px}
+table{border-collapse:collapse;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums}
+th,td{padding:6px 9px;text-align:left;border-bottom:1px solid #e3eaf0}
+thead th{position:sticky;top:0;z-index:1;background:#edf3f8;color:#293e52}
+tbody tr:nth-child(even){background:#f8fbfd} td.num{text-align:right;white-space:nowrap}
+.empty{color:var(--muted);padding:12px}.unresolved{color:#76450d;background-image:repeating-linear-gradient(135deg,transparent 0 5px,#dfa65e4d 5px 7px)}
+details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
+.tooltip{position:fixed;z-index:3;display:none;pointer-events:none;max-width:min(340px,90vw);padding:6px 9px;background:#142e43;color:#fff;
+ border-radius:5px;font-size:.8rem;white-space:pre-line;box-shadow:0 2px 8px #122b4055}
+.badge{display:inline-block;padding:1px 6px;border-radius:4px;background:#e1eef5;color:#204f73;font-size:.82rem}
+@media(max-width:650px){.masthead{padding:23px 14px 18px}.sections,main{padding-left:12px;padding-right:12px} section{padding:13px}.kpis{gap:6px} .sections .shell{gap:0 13px}}
+</style>
+</head>
+<body>
+<header class="masthead"><div class="shell">
+  <h1 id="title">OPT scheduling block review</h1>
+  <p>Scheduling blocks, pointing coverage and calibration</p>
+</div></header>
+<nav class="sections" aria-label="Reviewer views"><div class="shell">
+  <a href="#timeline">Scan timeline</a><a href="#pointings">RA–Dec pointings</a>
+  <a href="#windows">Start-LST windows</a><a href="#budget">Time budget</a>
+  <a href="#coverage">Target integration</a><a href="#gain">Gain separation</a>
+</div></nav>
+<main class="shell">
+<div class="kpis" id="kpis"></div>
+<div id="notes" class="notice" hidden></div>
+<noscript><p class="notice">Enable JavaScript to display the embedded reviewer views.</p></noscript>
+<section id="timeline">
+  <h2>Scan timeline</h2>
+  <p class="hint">Tracks use OPT completion timestamps and logged durations. White space includes slews and setup.</p>
+  <div class="controls"><label>Scheduling block<select id="timeline-block"></select></label></div>
+  <p class="status" id="timeline-status"></p>
+  <div class="legend" id="timeline-legend"></div>
+  <div class="chart" id="timeline-chart"></div>
+  <h3>Same-calibrator brackets</h3>
+  <p class="chart-note">Cadence runs from the start of one gain scan to the start of the next, including intervening slews and scans.</p>
+  <div id="brackets"></div>
+</section>
+<section id="pointings">
+  <h2>RA–Dec pointing map</h2>
+  <p class="hint">Select a pointing to inspect its offsets and half-power contours. Footprint candidates are unresolved.</p>
+  <div class="controls">
+    <label>Band<select id="map-band"></select></label>
+    <label>Scheduling block<select id="map-block"></select></label>
+    <label>Pointing<select id="map-point"></select></label>
+    <label class="check"><input id="map-zoom" type="checkbox" checked> Zoom to selected pointing</label>
+  </div>
+  <div class="legend" id="map-legend"></div>
+  <p class="status" id="map-status"></p>
+  <div class="chart" id="map-chart"></div>
+  <p class="chart-note">Response is estimated with a circular MeerKAT cosine-taper power model. Contours mark 50% power.</p>
+  <div id="map-associations"></div>
+</section>
+<section id="windows">
+  <h2>Start-LST windows</h2>
+  <p class="hint">Windows are sampled every five sidereal minutes or finer. Elevation applies to the timed scans. Solar conflicts use the UTC date of the simulation or the requested UTC start.</p>
+  <div class="controls">
+    <label>Band<select id="window-band"></select></label>
+    <label>Scheduling block details<select id="window-block"></select></label>
+  </div>
+  <div class="legend" id="window-legend"></div>
+  <div class="chart chart-scroll" id="window-chart"></div>
+  <div class="status" id="window-status"></div>
+</section>
+<section id="budget">
+  <h2>Time budget</h2>
+  <div class="controls">
+    <label>Group by<select id="budget-group"><option value="band">Band</option><option value="block">Scheduling block</option></select></label>
+    <label>Band<select id="budget-band"></select></label>
+  </div>
+  <div class="legend" id="budget-legend"></div>
+  <div class="chart chart-scroll" id="budget-chart"></div>
+  <p class="status" id="budget-status"></p>
+</section>
+<section id="coverage">
+  <h2>Nominal on-source time</h2>
+  <p class="hint">Each confirmed member receives the full completed scan duration. Candidate associations have unresolved coverage. See the pointing map for the estimated primary-beam response.</p>
+  <div class="controls">
+    <label>Find an approved target<input id="target-filter" type="search" placeholder="Source name or ID"></label>
+    <label class="check"><input id="target-unresolved" type="checkbox"> Unresolved candidates only</label>
+  </div>
+  <p class="status" id="coverage-status"></p>
+  <div id="coverage-table"></div>
+  <details><summary id="unresolved-label">Unresolved pointing coverage</summary><div id="unresolved-table"></div></details>
+</section>
+<section id="gain">
+  <h2>Target–gain-calibrator separation</h2>
+  <p class="hint">Each point is a science scan with a usable same-calibrator bracket. Numbers identify the widest distinct pairs.</p>
+  <div class="controls"><label>Band<select id="gain-band"></select></label></div>
+  <div class="legend" id="gain-legend"></div>
+  <div class="chart" id="gain-chart"></div>
+  <p class="status" id="gain-status"></p>
+  <div id="gain-widest"></div>
+</section>
+</main>
+<div id="tip" class="tooltip" aria-hidden="true"></div>
+<script id="report-data" type="application/json"><!-- REPORT_DATA --></script>
+<script>
+"use strict";
+const report = JSON.parse(document.getElementById("report-data").textContent);
+const $ = id => document.getElementById(id);
+const colors = {
+  target:"#16877a",gaincal:"#315f9b",bpcal:"#9b5a13",polcal:"#864f88",other:"#596b7e",remaining:"#b6c6d3",
+  window:"#3477a8",elevation:"#c0701a",solar:"#ae3c60",sim:"#192c45",
+  catalogue:"#58758a",point:"#29619b",direct:"#225a91",confirmed:"#027b70",candidate:"#a9681c"
+};
+const labels = {target:"Science",gaincal:"Gain",bpcal:"Bandpass",polcal:"Polarisation",other:"Unclassified track",remaining:"Remaining elapsed"};
+const roleOrder = Object.keys(labels);
+const fmt = (n, d=1) => n == null ? "Unavailable" : Number(n).toFixed(d);
+const hours = n => n == null ? "Unavailable" : fmt(n / 3600, 3) + " h";
+const minutes = n => n == null ? "Unavailable" : fmt(n / 60, 2) + " min";
+const mod = (a,b) => ((a % b) + b) % b;
+const clock = h => {
+  const m = mod(Math.round(h * 60), 1440);
+  return String(Math.floor(m / 60)).padStart(2,"0") + ":" + String(m % 60).padStart(2,"0");
+};
+const utc = (base, seconds) => base && seconds != null
+  ? new Date(Date.parse(base) + seconds * 1000).toISOString().replace("T"," ").replace(".000Z","Z") : "Unavailable";
+const bandColor = (band) => band === "L" ? "#3172ad" : band === "UHF" ? "#148373" : "#854e83";
+const fileOrder = (a,b) => a.file.localeCompare(b.file,undefined,{numeric:true});
+const set = (id,text) => { $(id).textContent = text; };
+function html(tag, text, attributes={}) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  for (const [key,value] of Object.entries(attributes)) el.setAttribute(key,value);
+  return el;
+}
+function svg(parent, tag, attributes={}, text=null) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [key,value] of Object.entries(attributes)) el.setAttribute(key,value);
+  if (text != null) el.textContent = text;
+  parent.append(el);
+  return el;
+}
+function startChart(id, height, description, width=1040) {
+  const parent = $(id);
+  parent.replaceChildren();
+  const root = svg(parent,"svg",{viewBox:`0 0 ${width} ${height}`,role:"img","aria-label":description});
+  return root;
+}
+function options(id, pairs, prior="") {
+  const select = $(id);
+  select.replaceChildren(...pairs.map(([v,s]) => html("option",s,{value:v})));
+  if (pairs.some(([v]) => String(v) === String(prior))) select.value = prior;
+}
+function bandOptions(id, all=true, prior="") {
+  options(id,[...(all ? [["","All bands"]] : []),...report.bands.map(b => [b,b])],prior);
+}
+function bandBlocks(band) {
+  return report.blocks.filter(b => !band || b.band === band).sort(fileOrder);
+}
+function blockOptions(id, band="", all=false, prior="") {
+  options(id,[...(all ? [["","All blocks"]] : []),...bandBlocks(band).map(b => [b.index,b.file])],prior);
+}
+function line(root, x1,y1,x2,y2, opts={}) { return svg(root,"line",{x1,y1,x2,y2,...opts}); }
+function text(root, x,y,value,opts={}) { return svg(root,"text",{x,y,...opts},value); }
+function rect(root, x,y,width,height,opts={}) { return svg(root,"rect",{x,y,width,height,...opts}); }
+function mark(root, cx,cy,r,opts={}) { return svg(root,"circle",{cx,cy,r,...opts}); }
+function scale(low, high, start, end) {
+  return v => start + (end-start) * (v-low) / ((high-low) || 1);
+}
+function ticks(low,high,count,step=null) {
+  if (high <= low) return [low];
+  if (step == null) {
+    const rough = (high-low)/count;
+    const base = 10 ** Math.floor(Math.log10(rough));
+    step = base * ([1,2,2.5,5,10].find(s => s >= rough/base));
+  }
+  const values = [];
+  for (let i = Math.ceil((low - 1e-8)/step); i*step <= high+1e-8; i++) values.push(i*step);
+  return values;
+}
+function legend(id, entries) {
+  $(id).replaceChildren(...entries.map(([caption,c]) => {
+    const item = html("span");
+    item.append(html("i",null,{class:"swatch",style:`background:${c}`}),document.createTextNode(caption));
+    return item;
+  }));
+}
+function table(id, columns, rows, empty="No entries to display.") {
+  const parent = $(id);
+  parent.replaceChildren();
+  if (!rows.length) { parent.append(html("p",empty,{class:"empty"})); return; }
+  const wrap = html("div",null,{class:"table-wrap"});
+  const grid = html("table");
+  const header = grid.createTHead().insertRow();
+  for (const title of columns) header.append(html("th",title,{scope:"col"}));
+  const body = grid.createTBody();
+  for (const cells of rows) {
+    const row = body.insertRow();
+    for (const cell of cells) {
+      if (cell && typeof cell === "object") row.append(html("td",cell.text,cell.attrs || {}));
+      else row.append(html("td",cell));
+    }
+  }
+  wrap.append(grid);
+  parent.append(wrap);
+}
+function xGrid(root, x, values, y0, y1, title, stringify=v=>String(Number(v.toFixed(4)))) {
+  for (const value of values) {
+    line(root,x(value),y0,x(value),y1,{class:"grid"});
+    text(root,x(value),y1+17,stringify(value),{"text-anchor":"middle"});
+  }
+  line(root,x(values[0]),y1,x(values.at(-1)),y1,{class:"axis"});
+  text(root,(x(values[0])+x(values.at(-1)))/2,y1+35,title,{"text-anchor":"middle",class:"strong"});
+}
+function labelsForSource(source) {return source.id && source.id !== source.name ? `${source.name} (${source.id})` : source.name;}
+function compactFile(file) { return file.replace(/\.json$/i,""); }
+function emptyChart(id, message) { $(id).replaceChildren(html("p",message,{class:"empty"})); }
+
+function initSummary() {
+  set("title",report.project);
+  document.title = report.project + " · OPT review";
+  const known = report.blocks_with_elapsed;
+  const items = [
+    ["Scheduling blocks",String(report.blocks.length)],
+    ["Logged science time",hours(report.science_seconds)],
+    [known === report.blocks.length ? "OPT elapsed time" : `OPT elapsed · ${known}/${report.blocks.length} blocks`,known ? hours(report.elapsed_seconds) : "Unavailable"],
+    ["Requested science time",hours(report.requested_science_seconds)]
+  ];
+  if (report.allocation_hours.total != null) items.push(["Project allocation",fmt(report.allocation_hours.total,3) + " h"]);
+  for (const [name,value] of items) {
+    const card = html("div",null,{class:"kpi"});
+    card.append(html("span",name),html("strong",value));
+    $("kpis").append(card);
+  }
+  if (report.notes.length) {
+    $("notes").hidden = false;
+    $("notes").append(...report.notes.map(n => html("p",n)));
+  }
+}
+
+function drawTimeline() {
+  const block = report.blocks[Number($("timeline-block").value)];
+  const timed = block.scans.filter(s => s.start != null);
+  const brackets = block.brackets;
+  legend("timeline-legend",roleOrder.slice(0,5).map(k => [labels[k],colors[k]]));
+  const origin = block.start_utc ? `Simulated start ${utc(block.start_utc,0)}.`
+    : block.timeline_origin ? `Axis begins at first timed scan, ${utc(block.timeline_origin,0)}. Simulated start unavailable.` : "OPT scan timestamps unavailable.";
+  const unmatched = block.scans.filter(s => s.role === "target" && s.bracket_status).length;
+  set("timeline-status",`${origin} ${timed.length}/${block.scans.length} timed tracks. ${unmatched} science scans lack a same-calibrator bracket.`);
+
+  if (!timed.length) emptyChart("timeline-chart","Timestamped completed tracks are required for the scan timeline.");
+  else {
+    const minimum = Math.min(0,...timed.map(s=>s.start))/60;
+    const maximum = Math.max(block.elapsed || 0,...timed.map(s=>s.end))/60;
+    const root = startChart("timeline-chart",194,"Scan timeline for " + block.file);
+    const x = scale(minimum,maximum,104,1012);
+    xGrid(root,x,ticks(minimum,maximum,9),18,145,"Elapsed minutes");
+    text(root,10,54,"Gain brackets",{class:"strong"});
+    text(root,10,104,"Tracks",{class:"strong"});
+    for (const [i,b] of brackets.entries()) {
+      const before = block.scans[b.before], after = block.scans[b.after];
+      if (before.start == null || after.start == null) continue;
+      const y = 43 + (i%2)*12;
+      const a = x(before.start/60), z = x(after.start/60);
+      const tip = `${b.gain} · ${minutes(b.cadence)} cadence\n${b.scans.map(i=>block.scans[i].name).join(", ")}`;
+      const g = svg(root,"g",{"data-tip":tip});
+      line(g,a,y,z,y,{stroke:colors.gaincal,"stroke-width":3});
+      mark(g,a,y,3.5,{fill:colors.gaincal}); mark(g,z,y,3.5,{fill:colors.gaincal});
+    }
+    for (const scan of timed) {
+      const bracket = scan.bracket == null ? scan.bracket_status : `${brackets[scan.bracket].gain} bracket, ${minutes(brackets[scan.bracket].cadence)} cadence`;
+      const tip = [scan.name,scan.roles.map(r=>labels[r]).join(" / ") || labels[scan.role],minutes(scan.duration),
+        utc(block.timeline_origin,scan.start) + " → " + utc(block.timeline_origin,scan.end),bracket].filter(Boolean).join("\n");
+      rect(root,x(scan.start/60),84,Math.max(.7,x(scan.end/60)-x(scan.start/60)),33,{fill:colors[scan.role],rx:2,"data-tip":tip});
+    }
+  }
+  table("brackets",["Gain calibrator","Science scans between brackets","First gain starts UTC","Next gain starts UTC","Cadence"],
+    brackets.map(b=>[b.gain,b.scans.map(i=>block.scans[i].name).join(", "),
+      utc(block.timeline_origin,block.scans[b.before].start),utc(block.timeline_origin,block.scans[b.after].start),minutes(b.cadence)]),
+    "No same-calibrator brackets were resolved from the scan sequence.");
+}
+
+const linkLabels = {direct:"Coordinate match",confirmed:"Confirmed member",candidate:"Unresolved candidate"};
+function mapPoints() {
+  return report.pointings.map((p,i)=>({...p,i})).filter(p=>p.band === $("map-band").value
+    && (!$("map-block").value || String(p.block) === $("map-block").value));
+}
+function mapPointOptions() {
+  const points = mapPoints().sort((a,b)=>a.name.localeCompare(b.name) || a.block-b.block);
+  options("map-point",[["","Overview"],...points.map(p=>[p.i,`${p.name} · ${compactFile(report.blocks[p.block].file)}`])],$("map-point").value);
+}
+function raOrigin(positions) {
+  const ras = [...new Set(positions.map(p=>p[0]))].sort((a,b)=>a-b);
+  const gaps = ras.map((p,i)=>(ras[i+1] ?? (ras[0]+360))-p);
+  const i = gaps.indexOf(Math.max(...gaps));
+  return mod(ras[i] + gaps[i]/2 + 180,360);
+}
+function beamPath(position,radius,project) {
+  const deg = Math.PI/180;
+  const a = position[0]*deg, d = position[1]*deg, r = radius*deg;
+  let path = "", lastX = null;
+  for (let i=0;i<=64;i++) {
+    const t = i/64*2*Math.PI;
+    const dd = Math.asin(Math.sin(d)*Math.cos(r)+Math.cos(d)*Math.sin(r)*Math.cos(t));
+    const da = Math.atan2(Math.sin(t)*Math.sin(r)*Math.cos(d),Math.cos(r)-Math.sin(d)*Math.sin(dd));
+    const [x,y] = project([(a+da)/deg,dd/deg]);
+    path += `${lastX == null || Math.abs(x-lastX)>610 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
+    lastX = x;
+  }
+  return path;
+}
+function drawMap() {
+  const selected = $("map-point").value;
+  const focus = selected === "" ? null : report.pointings[Number(selected)];
+  const points = mapPoints();
+  const positioned = points.filter(p=>p.position);
+  const catalogue = report.catalogue.filter(s=>s.position);
+  const block = focus ? report.blocks[focus.block] : null;
+  const frequencyColors = ["#61549d","#8b486e","#9f521c"];
+  const caption = [["Proposal source",colors.catalogue],["OPT centre",colors.point],
+    ...Object.entries(linkLabels).map(([k,s])=>[s,colors[k]])];
+  if (block) block.frequencies.forEach((f,i)=>caption.push([`${["Min","Mid","Max"][i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]));
+  legend("map-legend",caption);
+  let status = `${positioned.length}/${points.length} pointing centres and ${catalogue.length}/${report.catalogue.length} catalogue positions available.`;
+  if (focus) status = [`${focus.name} · ${focus.status} · ${focus.scan_count ? minutes(focus.seconds) + " logged" : "Scan duration unavailable"}.`,
+    focus.membership_source ? `Membership source: ${focus.membership_source}.` : "",...focus.notes].filter(Boolean).join(" ");
+  else status += " Select a pointing to show its frequency-labelled contours and associations.";
+  set("map-status",status);
+  if (!catalogue.length && !positioned.length) emptyChart("map-chart","Pointing and catalogue coordinates unavailable.");
+  else {
+    const positions = [...catalogue.map(s=>s.position),...positioned.map(p=>p.position)];
+    const centre = focus?.position?.[0] ?? raOrigin(positions);
+    const wrap = r => mod(r-centre+180,360)-180;
+    let ras = positions.map(p=>wrap(p[0])), decs = positions.map(p=>p[1]);
+    if (focus?.position && $("map-zoom").checked) {
+      const radius = Math.max(.25,block.beam_radii[0] || 0);
+      const [ra,dec] = focus.position;
+      const wide = Math.min(170, radius/Math.max(.02,Math.cos(dec*Math.PI/180))*1.3);
+      ras = [-wide,wide]; decs = [dec-radius*1.3,dec+radius*1.3];
+      for (const link of focus.links) {
+        const pos = report.catalogue[link.source].position;
+        if (pos) {ras.push(wrap(pos[0])); decs.push(pos[1]);}
+      }
+    }
+    const xPad = Math.max(.025, (Math.max(...ras)-Math.min(...ras))*.055);
+    const yPad = Math.max(.025, (Math.max(...decs)-Math.min(...decs))*.055);
+    const lo = Math.max(-180,Math.min(...ras)-xPad), hi = Math.min(180,Math.max(...ras)+xPad);
+    const bottom = Math.max(-90,Math.min(...decs)-yPad), top = Math.min(90,Math.max(...decs)+yPad);
+    const root = startChart("map-chart",462,`Right ascension and declination for ${$("map-band").value}`);
+    const x = scale(lo,hi,1007,64), y = scale(bottom,top,414,20);
+    xGrid(root,x,ticks(lo,hi,8),20,414,"Right ascension (hours)",value=>clock(mod(value+centre,360)/15));
+    for (const t of ticks(bottom,top,7)) {
+      line(root,64,y(t),1007,y(t),{class:"grid"});
+      text(root,56,y(t)+4,`${Number(t.toFixed(2))}°`,{"text-anchor":"end"});
+    }
+    line(root,64,20,64,414,{class:"axis"});
+    text(root,15,210,"Declination (degrees)",{transform:"rotate(-90 15 210)","text-anchor":"middle",class:"strong"});
+    const clip = svg(root,"clipPath",{id:"sky-clip"}); rect(clip,64,20,943,394);
+    const area = svg(root,"g",{"clip-path":"url(#sky-clip)"});
+    const project = p => [x(wrap(p[0])),y(p[1])];
+    for (const source of catalogue) {
+      const [sx,sy] = project(source.position);
+      mark(area,sx,sy,2.7,{fill:colors.catalogue,opacity:.64,"data-tip":labelsForSource(source)});
+    }
+    if (focus?.position) {
+      const [sx,sy] = project(focus.position);
+      block.beam_radii.forEach((radius,i)=>svg(area,"path",{d:beamPath(focus.position,radius,project),
+        stroke:frequencyColors[i],"stroke-width":1.7,"stroke-dasharray":["","7 3","2 2"][i],fill:"none",
+        "data-tip":`${["Min","Mid","Max"][i]} ${block.frequencies[i]} MHz · 50% power · ${fmt(radius*60,2)}′ radius`}));
+      for (const link of focus.links) {
+        const source = report.catalogue[link.source];
+        if (!source.position) continue;
+        const [dx,dy] = project(source.position);
+        const tip = `${labelsForSource(source)}\n${linkLabels[link.kind]} · ${fmt(link.offset_arcmin,2)}′ offset`;
+        line(area,sx,sy,dx,dy,{stroke:colors[link.kind],"stroke-width":1.7,"stroke-dasharray":link.kind==="candidate" ? "5 3" : "", "data-tip":tip});
+        mark(area,dx,dy,5,{fill:"#fff",stroke:colors[link.kind],"stroke-width":2,"data-tip":tip});
+      }
+    }
+    for (const p of positioned) {
+      const [px,py] = project(p.position);
+      const chosen = String(p.i) === selected;
+      const marker = rect(area,px-(chosen?4:2.5),py-(chosen?4:2.5),chosen?8:5,chosen?8:5,{
+        fill:colors.point,stroke:"#fff","stroke-width":chosen?1.5:.6,class:"selectable",
+        opacity:focus && !chosen ? .45 : 1,"data-tip":`${p.name}\n${report.blocks[p.block].file}\n${p.status}`
+      });
+      marker.addEventListener("click",()=>{$("map-point").value=String(p.i);drawMap();});
+    }
+  }
+  if (focus) {
+    const bands = block.frequencies.map((f,i)=>`${["Min","Mid","Max"][i]} ${fmt(f,f%1===0?0:2)} MHz response`);
+    table("map-associations",["Proposal source","Association","Offset (arcmin)",...bands],focus.links.map(link=>[
+      labelsForSource(report.catalogue[link.source]),linkLabels[link.kind],fmt(link.offset_arcmin,2),
+      ...block.frequencies.map((_,i)=>link.response[i] == null ? "Unavailable" : fmt(link.response[i]*100,1)+"%")
+    ]),"No source associations available for this pointing.");
+  } else $("map-associations").replaceChildren();
+}
+
+function wrappedRanges(low,high) {
+  if (high < low) high += 24;
+  if (low >= 24) return [[low-24,high-24]];
+  return high <= 24 ? [[low,high]] : [[low,24],[0,high-24]];
+}
+function windowLabel(w) {
+  if (w.start == null || w.end == null) return "Start-LST limits unavailable";
+  return `${clock(w.start)} → ${clock(w.end)}${w.wrap ? " (wraps midnight)" : ""}`;
+}
+function drawWindows() {
+  const band = $("window-band").value;
+  const blocks = bandBlocks(band);
+  const chosen = Number($("window-block").value);
+  const chartHeight = Math.max(124,blocks.length*26+64);
+  const root = startChart("window-chart",chartHeight,"Start-LST windows, conflict ranges and simulated starts");
+  const x = scale(0,24,350,1008);
+  xGrid(root,x,ticks(0,24,12,2),14,chartHeight-42,"Local sidereal time",h=>h===24 ? "24:00" : clock(h));
+  legend("window-legend",[["Requested window",colors.window],["Below elevation horizon",colors.elevation],
+    ["Date-specific solar conflict",colors.solar],["Simulated start",colors.sim]]);
+  blocks.forEach((block,i)=>{
+    const w = block.window, y = 17+i*26;
+    if (block.index === chosen) rect(root,5,y,1007,24,{fill:"#e8f1f7",opacity:.72});
+    const label = text(root,12,y+16,compactFile(block.file),{class:"strong selectable","data-tip":block.file + "\n" + windowLabel(w)});
+    label.addEventListener("click",()=>{$("window-block").value=String(block.index);drawWindows();});
+    if (w.start != null && w.end != null) {
+      for (const [a,b] of wrappedRanges(w.start,w.end))
+        rect(root,x(a),y+6,Math.max(2,x(b)-x(a)),12,{rx:2,fill:colors.window,opacity:.69,"data-tip":windowLabel(w)});
+    }
+    for (const [name,ranges,shift,tip] of [
+      ["elevation",w.elevation,4,"Below elevation horizon"],["solar",w.solar,15,"Solar conflict on the simulation/requested date"]
+    ]) for (const [low,high] of ranges) for (const [a,b] of wrappedRanges(low,high))
+      rect(root,x(a),y+shift,Math.max(2,x(b)-x(a)),5,{fill:colors[name],rx:1,"data-tip":tip+ ` · ${clock(a)} → ${clock(b)}`});
+    if (w.simulated != null) {
+      const px = x(w.simulated);
+      line(root,px,y+2,px,y+21,{stroke:colors.sim,"stroke-width":2,"data-tip":`Simulated start ${clock(w.simulated)} LST · ${utc(w.utc,0)}`});
+      mark(root,px,y+3,3,{fill:colors.sim,"data-tip":`Simulated start ${clock(w.simulated)} LST · ${utc(w.utc,0)}`});
+    }
+  });
+  const block = report.blocks[chosen];
+  if (block) {
+    const w = block.window;
+    const parts = [windowLabel(w) + ".",w.simulated == null ? "Simulated start unavailable."
+      : `Simulated start ${clock(w.simulated)} LST (${utc(w.utc,0)}).`,
+      w.lowest_elevation == null ? "" : `Lowest sampled elevation ${fmt(w.lowest_elevation,2)}° across the requested start window. Horizon ${fmt(w.horizon,1)}°.`,
+      w.elevation.length ? "Elevation conflict ranges are marked above." : "",
+      w.solar.length ? `Solar conflict ranges are marked for ${w.date}.` : "",
+      ...w.notes];
+    $("window-status").replaceChildren(html("p",parts.filter(Boolean).join(" ")));
+  }
+}
+
+function sumBudgets(blocks,allocation) {
+  const summed = {allocation,notes:[]};
+  for (const key of [...roleOrder,"total"]) {
+    const values = blocks.map(b=>b.budget[key]).filter(v=>v != null);
+    summed[key] = values.length ? values.reduce((a,b)=>a+b,0) : null;
+  }
+  const issueCount = blocks.filter(b=>b.budget.notes.length).length;
+  if (issueCount) summed.notes.push(`${issueCount} block budgets have missing or unresolved inputs.`);
+  const durations = blocks.filter(b=>b.budget.total != null).length;
+  if (durations !== blocks.length) summed.notes.push(`Elapsed total covers ${durations}/${blocks.length} blocks.`);
+  return summed;
+}
+function drawBudget() {
+  const blocks = bandBlocks($("budget-band").value);
+  const byBlock = $("budget-group").value === "block";
+  const rows = byBlock ? blocks.map(b=>({name:compactFile(b.file),...b.budget})) :
+    [...new Set(blocks.map(b=>b.band))].sort().map(band=>({
+      name:band,...sumBudgets(blocks.filter(b=>b.band===band),report.allocation_hours.bands[band])
+    }));
+  if (!byBlock && !$("budget-band").value && report.allocation_hours.total != null) {
+    rows.push({name:"Project",...sumBudgets(blocks,report.allocation_hours.total)});
+  }
+  const markers = rows.some(row=>row.allocation != null);
+  legend("budget-legend",[...roleOrder.map(k=>[labels[k],colors[k]]),...(markers ? [["Allocated time","#233247"]] : [])]);
+  if (!rows.length) { emptyChart("budget-chart","No block budgets available."); return; }
+  const chartHeight = Math.max(118,rows.length*33+59);
+  const root = startChart("budget-chart",chartHeight,"Stacked time budgets " + (byBlock ? "by scheduling block" : "by band"));
+  const right = Math.max(.5,...rows.map(row=>Math.max(
+    row.total/3600 || 0,row.allocation || 0,roleOrder.reduce((sum,k)=>sum+(row[k] || 0)/3600,0)
+  )));
+  const x = scale(0,right*1.05,350,972);
+  xGrid(root,x,ticks(0,right*1.05,8),12,chartHeight-40,"Hours");
+  rows.forEach((row,i)=>{
+    const y = i*33+15;
+    text(root,12,y+17,row.name,{class:"strong","data-tip":row.name + (row.notes.length ? "\n"+row.notes.join("\n") : "")});
+    let current = 0;
+    for (const key of roleOrder) {
+      if (!row[key]) continue;
+      const next = current + row[key]/3600;
+      rect(root,x(current),y+5,Math.max(.5,x(next)-x(current)),17,{fill:colors[key],
+        "data-tip":`${row.name} · ${labels[key]} · ${hours(row[key])}`});
+      current = next;
+    }
+    if (row.allocation != null) {
+      const px = x(row.allocation);
+      line(root,px,y+1,px,y+27,{stroke:"#233247","stroke-width":2,"data-tip":`${row.name} allocation · ${fmt(row.allocation,3)} h`});
+    }
+    text(root,x(current)+6,y+18,row.total==null ? "Elapsed unavailable" : hours(row.total),
+      {"data-tip":row.notes.join("\n") || hours(row.total)});
+  });
+  const issueCount = blocks.filter(b=>b.budget.notes.length).length;
+  const status = [markers ? "Vertical marks show supplied allocations." : "Block or band allocations unavailable for this view.",
+    issueCount ? `${issueCount} block budgets have missing or unresolved inputs. Hover a label for details.` : "",
+    "Remaining elapsed time is the OPT total less completed tracks. Each science scan is counted once."
+  ];
+  set("budget-status",status.filter(Boolean).join(" "));
+}
+
+function drawCoverage() {
+  const query = $("target-filter").value.trim().toLowerCase();
+  const unresolvedOnly = $("target-unresolved").checked;
+  const bands = ["L","UHF"];
+  const sources = report.catalogue.filter(s=>labelsForSource(s).toLowerCase().includes(query)
+    && (!unresolvedOnly || bands.some(b=>s.coverage[b]?.unresolved.length)));
+  const peak = Math.max(1,...report.catalogue.flatMap(s=>bands.map(b=>s.coverage[b]?.seconds || 0)));
+  const existingBands = new Set(report.bands);
+  const rows = sources.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true})).map(source=>[
+    labelsForSource(source),...bands.map(b=>{
+      const cell = source.coverage[b], seconds = cell?.seconds || 0;
+      const unresolved = cell?.unresolved || [];
+      const alpha = seconds ? .10+.35*Math.sqrt(seconds/peak) : 0;
+      const description = [
+        seconds ? minutes(seconds) + " confirmed nominal on-source" : "Confirmed on-source time unavailable",
+        unresolved.length ? "Unresolved candidates: " + unresolved.join(", ") : "",
+        !existingBands.has(b) ? b + " observing blocks unavailable" : ""
+      ].filter(Boolean).join("\n");
+      return {text:seconds ? fmt(seconds/60,2)+(unresolved.length ? " + ?" : "")
+        : unresolved.length ? "Unresolved" : "—",
+        attrs:{class:`num${unresolved.length ? " unresolved" : ""}`,style:`background-color:rgba(22,135,122,${alpha})`,title:description}};
+    })
+  ]);
+  table("coverage-table",["Approved proposal target","L-band (min)","UHF (min)"],rows,
+    report.catalogue.length ? "No approved targets match this filter." : "Proposal catalogue unavailable.");
+  const missingBands = bands.filter(b=>!existingBands.has(b));
+  const unknown = report.blocks.reduce((total,b)=>total+b.unknown_science_seconds,0);
+  set("coverage-status",[
+    `${rows.length} of ${report.catalogue.length} approved targets shown. Shading represents confirmed nominal minutes.`,
+    missingBands.length ? `Observing blocks unavailable for ${missingBands.join(" and ")}.` : "",
+    unknown ? `${minutes(unknown)} of logged science could not be linked to a unique OPT target record.` : ""
+  ].filter(Boolean).join(" "));
+
+  const unresolved = report.pointings.filter(p=>p.status==="Unresolved" || !p.scan_count || p.links.some(l=>l.kind==="candidate")
+    || p.notes.some(n=>n.includes("source ID")));
+  set("unresolved-label",`Unresolved pointing coverage (${unresolved.length})`);
+  table("unresolved-table",["Pointing","Band","Scheduling block","Logged integration","Unresolved coverage"],
+    unresolved.map(p=>{
+      const candidates=p.links.filter(l=>l.kind==="candidate").map(l=>labelsForSource(report.catalogue[l.source]));
+      return [p.name,p.band,report.blocks[p.block].file,p.scan_count ? minutes(p.seconds) : "Unavailable",
+        [candidates.length ? "Candidates: "+candidates.join(", ") : "",...p.notes].filter(Boolean).join(" ")];
+    }),"No unresolved pointing coverage recorded.");
+}
+
+function drawGain() {
+  const blocks = bandBlocks($("gain-band").value);
+  const science = blocks.flatMap(block=>block.scans.filter(s=>s.role==="target").map(scan=>({block,scan})));
+  const points = science.filter(p=>p.scan.separation != null).map(({block,scan})=>({
+    scan,block,bracket:block.brackets[scan.bracket],separation:scan.separation
+  }));
+  const unbracketed = science.filter(p=>p.scan.bracket_status).length;
+  const lackingCoords = science.length - points.length - unbracketed;
+  const missingCadence = points.filter(p=>p.bracket.cadence == null).length;
+  set("gain-status",`${points.length} of ${science.length} science scans have a resolved pair. ${unbracketed} lack a same-calibrator bracket, ${lackingCoords} lack usable coordinates, and ${missingCadence} plotted pairs lack timed cadence.`);
+  legend("gain-legend",[...new Set(blocks.map(b=>b.band))].map(b=>[b,bandColor(b)]));
+  if (!points.length) {
+    emptyChart("gain-chart","A same-calibrator bracket and coordinates for both sources are required.");
+    $("gain-widest").replaceChildren();
+    return;
+  }
+  const pairKey = item => JSON.stringify([item.scan.name,item.bracket.gain]);
+  const largest = [];
+  const seen = new Set();
+  for (const item of [...points].sort((a,b)=>b.separation-a.separation)) {
+    const key = pairKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    largest.push(item);
+    if (largest.length === 5) break;
+  }
+  const root = startChart("gain-chart",429,"Angular separation from actual gain calibrator against elapsed cadence");
+  const maxX = Math.max(1,...points.map(p=>p.separation))*1.12;
+  const maxY = Math.max(5,...points.map(p=>(p.bracket.cadence || 0)/60))*1.12;
+  const x = scale(0,maxX,70,1002), y = scale(0,maxY,338,24);
+  xGrid(root,x,ticks(0,maxX,9),17,378,"Target–gain separation (degrees)");
+  for (const t of ticks(0,maxY,7)) {
+    line(root,70,y(t),1002,y(t),{class:"grid"});
+    text(root,62,y(t)+4,String(t),{"text-anchor":"end"});
+  }
+  line(root,70,24,70,338,{class:"axis"});
+  text(root,16,197,"Gain cadence (minutes)",{transform:"rotate(-90 16 197)","text-anchor":"middle",class:"strong"});
+  if (missingCadence) text(root,78,370,"Cadence unavailable",{class:"strong"});
+  const py = p => p.bracket.cadence == null ? 355 : y(p.bracket.cadence/60);
+  for (const point of points) {
+    const tip = `${point.scan.name} ↔ ${point.bracket.gain}\n${point.block.file}\n${fmt(point.separation,3)}° separation · ${minutes(point.bracket.cadence)} cadence`;
+    mark(root,x(point.separation),py(point),4,{fill:bandColor(point.block.band),opacity:.55,"data-tip":tip});
+  }
+  largest.forEach((point,i)=>{
+    const px=x(point.separation), yy=py(point);
+    mark(root,px,yy,8.5,{fill:"#20364a",stroke:"#fff","stroke-width":1.5,
+      "data-tip":`${i+1}. ${point.scan.name} ↔ ${point.bracket.gain} · ${fmt(point.separation,3)}°`});
+    text(root,px,yy+3.2,String(i+1),{style:"fill:#fff;font-size:9px;font-weight:700","text-anchor":"middle","pointer-events":"none"});
+  });
+  table("gain-widest",["Label","Target","Bracketing gain","Separation (°)","Cadence","Scheduling block"],
+    largest.map((p,i)=>[String(i+1),p.scan.name,p.bracket.gain,fmt(p.separation,3),minutes(p.bracket.cadence),p.block.file]));
+}
+
+function refreshMapFilters() {
+  blockOptions("map-block",$("map-band").value,true);
+  mapPointOptions();
+  drawMap();
+}
+function refreshWindows() {
+  blockOptions("window-block",$("window-band").value,false,$("window-block").value);
+  drawWindows();
+}
+function listen(id,event,handler) { $(id).addEventListener(event,handler); }
+
+initSummary();
+blockOptions("timeline-block");
+bandOptions("map-band",false);
+for (const id of ["window-band","budget-band","gain-band"]) bandOptions(id);
+drawTimeline();
+refreshMapFilters();
+refreshWindows();
+drawBudget();
+drawCoverage();
+drawGain();
+listen("timeline-block","change",drawTimeline);
+listen("map-band","change",refreshMapFilters);
+listen("map-block","change",()=>{mapPointOptions();drawMap();});
+listen("map-point","change",drawMap);
+listen("map-zoom","change",drawMap);
+listen("window-band","change",refreshWindows);
+listen("window-block","change",drawWindows);
+listen("budget-group","change",drawBudget);
+listen("budget-band","change",drawBudget);
+listen("target-filter","input",drawCoverage);
+listen("target-unresolved","change",drawCoverage);
+listen("gain-band","change",drawGain);
+
+document.addEventListener("pointermove",event=>{
+  const datum = event.target.closest("[data-tip]");
+  const tip = $("tip");
+  if (!datum) {tip.style.display="none";return;}
+  tip.textContent = datum.getAttribute("data-tip");
+  tip.style.display = "block";
+  tip.style.left = Math.max(4,Math.min(event.clientX+13,window.innerWidth-tip.offsetWidth-8)) + "px";
+  tip.style.top = Math.max(4,Math.min(event.clientY+14,window.innerHeight-tip.offsetHeight-8)) + "px";
+});
+</script>
+</body>
+</html>

@@ -49,6 +49,68 @@ catalogue source is within tolerance. For intentional grouping, pass
 values are catalogue names. A mapping can approve a renamed pointing outside
 the tolerance when the named catalogue source is unique and has valid coordinates.
 
+## Interactive reviewer report
+
+```bash
+python check_opt_json.py \
+    --master-csv targets.csv \
+    --epoch-json 'epoch-*.json' \
+    --show-all-scans \
+    --plots
+```
+
+Open the link in `OPT_SBsummary.md` to view `OPT_SBsummary.html` offline.
+Both files are written alongside the epoch JSONs. The CSV is updated in
+place, so use a copy to preserve the input catalogue.
+
+The report includes a UTC scan timeline with same-calibrator cadence, a
+band-filtered RA–Dec map, start-LST windows, time budgets by block and band,
+a nominal L-band/UHF integration heatmap, and a separation plot based on the
+gain calibrator that actually brackets each science scan.
+
+For an approved plan or PI-verified mapping, pass `--plot-config review.json`.
+All sections of the configuration are optional. This example uses fictitious
+pointing and source names.
+
+```json
+{
+  "group_membership": {
+    "UHF": {"Grouped pointing A": ["Source A", "Source B"]}
+  },
+  "allocation_hours": {
+    "total": 8,
+    "bands": {"UHF": 4},
+    "blocks": {"epoch-1.json": 2}
+  },
+  "frequency_ranges_mhz": {
+    "UHF": [580, 1015]
+  }
+}
+```
+
+Group members use the CSV `Source ID` column when present and the configured
+name column otherwise. An explicit OPT target list in `member_source_ids`
+(or `members`) is also accepted for that band. An empty list marks a known
+group with unresolved membership. Conflicting lists are flagged for review.
+Each confirmed member receives the full logged scan duration in the heatmap,
+and the telescope budget counts the scan once. Proposal sources inside the
+low-frequency half-power footprint are candidates until confirmed. The
+pointing map shows the estimated response separately at the minimum, midpoint
+and maximum frequencies.
+
+The time budget uses OPT's elapsed seconds and completed tracks. Allocation
+markers use supplied allocations in hours or an OPT `allocated_time_seconds`
+field. The map uses the configured or exported frequency range when available
+and otherwise derives it from the correlator settings or the nominal
+digitised band. The circular half-power contours use the simplified
+cosine-taper response from the [MeerKAT specifications](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/277315585).
+
+The LST chart samples candidate start times and checks the timed scan
+positions against the OPT horizon. For night-only or sunrise/sunset
+constraints it uses the date in the simulation or requested UTC start and
+the Sun's geometric horizon. It marks missing inputs and any use of offline
+Earth-orientation estimates.
+
 ## Dependencies
 
 - Python 3.x

@@ -1,0 +1,137 @@
+import csv
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from opt_review_plots import _brackets, _scan_records
+
+
+def target(name, dec, tags, **extra):
+    return {"name": name, "ra": "04:00:00", "dec": dec, "tags": tags, **extra}
+
+
+def simulation():
+    """Two science tracks with a slew between them and a shared gain bracket."""
+    start = "2024-03-20 "
+    entries = [
+        ("10:30:00", "Observation start up"),
+        ("10:30:16", "Tracked OuterGain for 10 seconds"),
+        ("10:32:30", "Tracked Field Group for 120 seconds"),
+        ("10:33:15", "Tracked Single for 40 seconds"),
+        ("10:33:35", "Tracked OuterGain for 10 seconds"),
+        ("10:33:35", "Total observation time 215.00 sec (3.58 min)"),
+    ]
+    return "\n".join(f"{start}{time}Z - {message}" for time, message in entries)
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.catalogue = self.folder / "catalogue.csv"
+        with self.catalogue.open("w", newline="") as handle:
+            csv.writer(handle).writerows([
+                ["Name", "RA", "DEC", "Source ID"],
+                ["Galaxy A", "04:00:00", "-30:20:00", "A"],
+                ["Galaxy B", "04:00:00", "-29:40:00", "B"],
+                ["Single", "04:00:00", "-35:00:00", "C"],
+            ])
+
+    def epoch(self, filename, band, **group_fields):
+        path = self.folder / filename
+        path.write_text(json.dumps({
+            "proposal_id": "Test proposal",
+            "lst_start": "23:30",
+            "lst_start_end": "01:30",
+            "horizon": 15,
+            "obs_setup": {"mandatory_night_obs": True},
+            "instrument": {"band": band},
+            "blocks": [{"targets": [
+                target("OuterGain | Alias", "-24:00:00", ["gaincal"]),
+                target("NearGain", "-30:01:00", ["gaincal"]),
+                target("Field Group", "-30:00:00", ["target"], **group_fields),
+                target("Single", "-35:00:00", ["target"]),
+            ]}],
+            "last_simulation": simulation(),
+        }), encoding="utf-8")
+        return path
+
+    def run_audit(self, *options):
+        script = Path(__file__).with_name("check_opt_json.py")
+        subprocess.run([sys.executable, str(script), "--master-csv", str(self.catalogue), *map(str, options)],
+                       capture_output=True, text=True, check=True)
+
+    def report_data(self, path):
+        html = path.read_text(encoding="utf-8")
+        return json.loads(re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)[1])
+
+    def test_opt_in_and_band_specific_membership(self):
+        l_band = self.epoch("l.json", "l", member_source_ids=["A", "B"])
+        repeated_l_band = self.epoch("l-second.json", "l")
+        uhf = self.epoch("uhf.json", "u")
+        common = ["--epoch-json", l_band, repeated_l_band, uhf]
+        report = self.folder / "OPT_SBsummary.html"
+        markdown = self.folder / "OPT_SBsummary.md"
+        self.run_audit(*common)
+        self.assertFalse(report.exists())
+        self.assertNotIn("OPT_SBsummary.html", markdown.read_text())
+
+        config = self.folder / "config.json"
+        config.write_text(json.dumps({"allocation_hours": {"blocks": {"uhf.json": 0.25}}}))
+        self.run_audit(*common, "--plots", "--plot-config", config)
+        self.assertIn("(OPT_SBsummary.html)", markdown.read_text())
+        data = self.report_data(report)
+
+        self.assertEqual(data["science_seconds"], 480)
+        self.assertEqual(data["elapsed_seconds"], 645)
+        by_band = {b["band"]: b for b in data["blocks"]}
+        self.assertEqual(by_band["UHF"]["budget"]["allocation"], 0.25)
+        self.assertTrue(by_band["L"]["window"]["wrap"])
+        self.assertIsNotNone(by_band["L"]["window"]["simulated"])
+        self.assertTrue(by_band["L"]["window"]["solar"])
+        self.assertEqual(by_band["UHF"]["frequencies"], [544, 816, 1088])
+        groups = [pointing for pointing in data["pointings"] if pointing["name"] == "Field Group"]
+        self.assertEqual([p["status"] for p in groups], ["Confirmed members", "Confirmed members", "Unresolved"])
+        self.assertEqual({link["kind"] for link in groups[-1]["links"]}, {"candidate"})
+        for source in data["catalogue"][:2]:
+            self.assertEqual(source["coverage"]["L"]["seconds"], 240)
+            self.assertEqual(source["coverage"]["UHF"]["seconds"], 0)
+            self.assertEqual(source["coverage"]["UHF"]["unresolved"], ["Field Group"])
+
+        l_block = by_band["L"]
+        self.assertEqual(l_block["brackets"][0]["gain"], "OuterGain")
+        self.assertEqual(l_block["brackets"][0]["scans"], [1, 2])
+        self.assertEqual(l_block["brackets"][0]["cadence"], 199)
+        self.assertEqual(l_block["scans"][1]["start"] - l_block["scans"][0]["end"], 14)
+        self.assertAlmostEqual(l_block["scans"][1]["separation"], 6.0)
+
+        config.write_text(json.dumps({"group_membership": {"UHF": {"Field Group": ["A", "B"]}}}))
+        self.run_audit(*common, "--plots", "--plot-config", config)
+        approved = self.report_data(report)
+        self.assertEqual(approved["science_seconds"], data["science_seconds"])
+        self.assertEqual(approved["elapsed_seconds"], data["elapsed_seconds"])
+        for source in approved["catalogue"][:2]:
+            self.assertEqual(source["coverage"]["UHF"], {"seconds": 120, "unresolved": []})
+
+    def test_different_gain_names_do_not_form_a_bracket(self):
+        records = [
+            {"name": "A", "position": [1, -20], "roles": ["gaincal"]},
+            {"name": "B", "position": [1, -30], "roles": ["gaincal"]},
+            {"name": "Target", "position": [1, -35], "roles": ["target"]},
+        ]
+        epoch = {"simulation_lines": [
+            "Tracked A for 60 seconds", "Tracked Target for 120 seconds", "Tracked B for 60 seconds",
+        ]}
+        scans, start, origin, elapsed = _scan_records(epoch, records, str.lower)
+        self.assertEqual([start, origin, elapsed], [None, None, None])
+        self.assertEqual(_brackets(scans, records, str.lower), [])
+        self.assertEqual(scans[1]["bracket_status"], "Different gain calibrators: A / B")
+
+
+if __name__ == "__main__":
+    unittest.main()
