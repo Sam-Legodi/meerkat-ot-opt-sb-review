@@ -3,7 +3,7 @@
 Audit OPT epoch JSONs against a master proposal CSV: parses simulation logs, tallies scan
 durations, checks gaincal bracketing and durations, verifies first scan is BPcal, compares
 total on-target time to requested time, cross-matches epoch targets to the master list
-(by name or coordinates) and updates Notes, reports separation extremes, band/LST coverage,
+using names and coordinates and updates Notes, reports separation extremes, band/LST coverage,
 overlap checks, and writes a markdown log alongside the JSONs.
 """
 
@@ -14,6 +14,7 @@ import ast
 import glob
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -30,6 +31,11 @@ try:
     import pandas as p
 except ImportError:
     p = None
+
+
+DEFAULT_MATCH_TOLERANCE_ARCSEC = 30.0
+SEPARATION_ROUNDOFF_ARCSEC = 1e-9
+GENERATED_SOURCE_NOTE = re.compile(r"found in [^/\\]+(?i:\.json)")
 
 
 def redtext(mystr: str) -> str:
@@ -74,6 +80,31 @@ def split_string(mystring: str, split_character: str) -> List[str]:
         return []
 
 
+def _skycoord(ra_value, dec_value):
+    """Parse decimal degrees or sexagesimal RA/Dec as an ICRS position."""
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+
+    try:
+        return SkyCoord(float(ra_value) * u.deg, float(dec_value) * u.deg, frame="icrs")
+    except (ValueError, TypeError):
+        pass
+
+    ra_text = str(ra_value).strip()
+    dec_text = str(dec_value).strip()
+    try:
+        return SkyCoord(ra_text, dec_text, unit=(u.hourangle, u.deg), frame="icrs")
+    except (ValueError, TypeError):
+        ra_parts = split_string(ra_text, ":")
+        dec_parts = split_string(dec_text, ":")
+        if len(ra_parts) < 3 or len(dec_parts) < 3:
+            raise
+
+        ra_hms = f"{ra_parts[0]}h{ra_parts[1]}m{ra_parts[2]}s"
+        dec_dms = f"{dec_parts[0]}d{dec_parts[1]}m{dec_parts[2]}s"
+        return SkyCoord(ra_hms, dec_dms, frame="icrs")
+
+
 def separation_radec(RA1, Dec1, RA2, Dec2, print_sep: bool = False):
     """
     Return angular separation between two sky positions.
@@ -81,28 +112,6 @@ def separation_radec(RA1, Dec1, RA2, Dec2, print_sep: bool = False):
     Parameters are accepted either in decimal degrees or as HH:MM:SS strings; the
     function tries both representations before falling back to NaN.
     """
-    from astropy import units as u
-    from astropy.coordinates import SkyCoord
-
-    def _skycoord(ra_value, dec_value):
-        try:
-            return SkyCoord(float(ra_value) * u.deg, float(dec_value) * u.deg, frame="icrs")
-        except Exception:
-            pass
-
-        ra_text = str(ra_value).strip()
-        dec_text = str(dec_value).strip()
-        try:
-            return SkyCoord(ra_text, dec_text, unit=(u.hourangle, u.deg), frame="icrs")
-        except Exception:
-            ra_parts = split_string(ra_text, ":")
-            dec_parts = split_string(dec_text, ":")
-            if len(ra_parts) < 3 or len(dec_parts) < 3:
-                raise
-
-            ra_hms = f"{ra_parts[0]}h{ra_parts[1]}m{ra_parts[2]}s"
-            dec_dms = f"{dec_parts[0]}d{dec_parts[1]}m{dec_parts[2]}s"
-            return SkyCoord(ra_hms, dec_dms, frame="icrs")
 
     try:
         c1 = _skycoord(RA1, Dec1)
@@ -141,7 +150,7 @@ def target_true(string1: str, string2: str) -> bool:
 
 
 def _canonical_name(name: str) -> str:
-    """Return a simplified, lower-case version of a target name for fuzzy matching."""
+    """Lower-case a target name and remove whitespace and pipe separators."""
     return re.sub(r"[\s|]+", "", str(name)).lower()
 
 
@@ -472,10 +481,29 @@ def _dec_to_degrees(value) -> float:
 
 def _append_note(existing: str, addition: str) -> str:
     """Append `addition` to a semi-colon separated note string without duplication."""
-    parts = [part.strip() for part in existing.split(";") if part.strip()] if existing else []
-    if addition not in parts:
-        parts.append(addition)
-    return "; ".join(parts)
+    if addition in (part.strip() for part in existing.split(";")):
+        return existing
+    return f"{existing}; {addition}" if existing else addition
+
+
+def _clear_generated_source_notes(notes: str, current_epoch_notes: set[str]) -> str:
+    """Remove the standalone epoch-file notes written by earlier audits."""
+    manual = []
+    for idx, part in enumerate(notes.split(";")):
+        text = part.strip()
+        if text in current_epoch_notes or GENERATED_SOURCE_NOTE.fullmatch(text):
+            continue
+        if idx and not manual:
+            part = part.removeprefix(" ")
+        manual.append(part)
+    return ";".join(manual)
+
+
+def _match_tolerance_arcsec(value) -> float:
+    tolerance = float(value)
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("Match tolerance must be finite and non-negative.")
+    return tolerance
 
 
 def CheckSources(
@@ -484,17 +512,35 @@ def CheckSources(
     ntag0: str = "",
     ratag0: str = "",
     dectag0: str = "",
+    match_tolerance_arcsec: float = DEFAULT_MATCH_TOLERANCE_ARCSEC,
+    source_map: Dict[str, str] | None = None,
 ):
     """
     Compare the proposal master catalogue against the science targets per JSON epoch.
 
-    The master CSV is updated with a `Notes` column that records the epoch file(s)
-    where each source appears, and a summary of positional separations is printed.
+    Exact normalized names require agreement within match_tolerance_arcsec.
+    For renamed pointings, source_map can explicitly identify the catalogue row
+    by name, including when its coordinates fall outside the tolerance.
+    Generated epoch notes are rebuilt from the accepted matches.
     """
-    print("\n ******\n TARGET NAMES & COORDINATES checks\n ******")
-    CROSSMATCH_MAX_ARCSEC = 300.0  # fallback max separation (5 arcmin) for coord-only matches
+    from astropy.coordinates import SkyCoord
 
-    d0 = p.read_csv(str(csv0))
+    tolerance = _match_tolerance_arcsec(match_tolerance_arcsec)
+    # Include sources exactly at the tolerance despite floating-point roundoff.
+    cutoff = tolerance + SEPARATION_ROUNDOFF_ARCSEC
+    mapped_sources = {}
+    for pointing, source in (source_map or {}).items():
+        if not isinstance(pointing, str) or not isinstance(source, str):
+            raise ValueError("Source map pointings and catalogue names must be strings.")
+        key, destination = _canonical_name(pointing), _canonical_name(source)
+        if not key or not destination or key in mapped_sources:
+            raise ValueError(f"Empty or duplicate source map entry for {pointing!r}.")
+        mapped_sources[key] = source
+
+    print("\n ******\n TARGET NAMES & COORDINATES checks\n ******")
+    print(f"Coordinate match tolerance: {tolerance:g} arcsec")
+
+    d0 = p.read_csv(str(csv0), dtype=str, keep_default_na=False)
     if not len(d0.columns):
         raise ValueError("Master CSV file has no columns.")
 
@@ -511,113 +557,128 @@ def CheckSources(
     if "Notes" not in d0.columns:
         d0["Notes"] = ""
     else:
-        # Ensure Notes column can store strings to avoid pandas dtype warnings.
-        d0["Notes"] = d0["Notes"].astype(object)
+        current_epoch_notes = {f"found in {os.path.basename(path)}" for path in epoch_targets}
+        d0["Notes"] = d0["Notes"].map(
+            lambda notes: _clear_generated_source_notes(notes, current_epoch_notes)
+        )
 
+    unknown_position = SkyCoord(np.nan, np.nan, unit="deg", frame="icrs")
+
+    def position_or_unknown(ra, dec):
+        try:
+            return _skycoord(ra, dec)
+        except (ValueError, TypeError):
+            return unknown_position
+
+    master_by_name = {}
     master_records = []
+    master_positions = []
     for idx, row in d0.iterrows():
+        name = row[ntag0]
+        ra, dec = row[ratag0], row[dectag0]
+        key = _canonical_name(name)
+        if key:
+            master_by_name.setdefault(key, []).append(idx)
         master_records.append(
             {
                 "index": idx,
-                "name": str(row[ntag0]),
-                "ra": str(row[ratag0]),
-                "dec": str(row[dectag0]),
+                "name": name,
+                "ra": ra,
+                "dec": dec,
             }
         )
+        master_positions.append(position_or_unknown(ra, dec))
+    catalogue_positions = (
+        SkyCoord(master_positions) if master_positions else SkyCoord([], [], unit="deg", frame="icrs")
+    )
 
-    min_sep_dict = {record["name"]: float("inf") for record in master_records}
     unmatched_targets: List[dict] = []
     matched_pairs: List[dict] = []
-    best_match_per_master: Dict[str, dict] = {}
+    best_match_per_master: Dict[int, dict] = {}
 
     for fpath, targets in epoch_targets.items():
         sci_targets = [
             target for target in targets if "target" in target.get("tags", [])
         ]
-        # print(f"\n'{os.path.basename(csv0)}'  v.s. '{os.path.basename(fpath)}'")
         if not sci_targets:
             print(bblue(" No science targets listed in this epoch file."))
             continue
 
+        epoch_file = os.path.basename(fpath)
         for epoch_target in sci_targets:
-            best_match = None
-            best_match_by_sep = None
-            for record in master_records:
-                sep = separation_radec(
-                    record["ra"], record["dec"], epoch_target["ra"], epoch_target["dec"]
-                )
-                if np.isnan(sep[1]):
-                    continue
-                if target_true(record["name"], epoch_target["name"]):
-                    if (best_match is None) or (sep[1] < best_match["sep_arcsec"]):
-                        best_match = {
-                            "record": record,
-                            "sep_arcsec": sep[1],
-                            "sep_arcmin": sep[1] / 60.0,
-                        }
-                if (best_match_by_sep is None) or (sep[1] < best_match_by_sep["sep_arcsec"]):
-                    best_match_by_sep = {
-                        "record": record,
-                        "sep_arcsec": sep[1],
-                        "sep_arcmin": sep[1] / 60.0,
-                    }
-
-            if not best_match and best_match_by_sep and best_match_by_sep["sep_arcsec"] <= CROSSMATCH_MAX_ARCSEC:
-                best_match = best_match_by_sep
-
-            if best_match:
-                record = best_match["record"]
-                idx = record["index"]
-                existing = str(d0.loc[idx, "Notes"]) if not p.isna(d0.loc[idx, "Notes"]) else ""
-                addition = f"found in {os.path.basename(fpath)}"
-                d0.loc[idx, "Notes"] = _append_note(existing, addition)
-                min_sep_dict[record["name"]] = min(
-                    min_sep_dict[record["name"]], best_match["sep_arcsec"]
-                )
-                existing_best = best_match_per_master.get(record["name"])
-                if (existing_best is None) or (best_match["sep_arcsec"] < existing_best["sep_arcsec"]):
-                    best_match_per_master[record["name"]] = {
-                        "epoch_name": epoch_target["name"],
-                        "master_name": record["name"],
-                        "sep_arcsec": best_match["sep_arcsec"],
-                        "sep_arcmin": best_match["sep_arcmin"],
-                        "epoch_file": os.path.basename(fpath),
-                        "ra_master": record["ra"],
-                        "dec_master": record["dec"],
-                        "ra_epoch": epoch_target["ra"],
-                        "dec_epoch": epoch_target["dec"],
-                    }
-                matched_pairs.append(
-                    {
-                        "sep_arcsec": best_match["sep_arcsec"],
-                        "master_name": record["name"],
-                        "epoch_name": epoch_target["name"],
-                        "epoch_file": os.path.basename(fpath),
-                    }
-                )
+            name = epoch_target["name"]
+            ra, dec = epoch_target.get("ra", ""), epoch_target.get("dec", "")
+            position = position_or_unknown(ra, dec)
+            separations = position.separation(catalogue_positions).arcsecond
+            within_tolerance = separations <= cutoff
+            key = _canonical_name(name)
+            exact_rows = master_by_name.get(key, [])
+            mapped_name = mapped_sources.get(key) if not exact_rows else None
+            reason = ""
+            if exact_rows:
+                candidates = [idx for idx in exact_rows if within_tolerance[idx]]
+                if not candidates:
+                    reason = f"exact-name coordinate conflict (tolerance {tolerance:g} arcsec)"
+                review_rows = candidates or exact_rows
+            elif mapped_name:
+                candidates = master_by_name.get(_canonical_name(mapped_name), [])
+                if not candidates:
+                    reason = f"mapped catalogue source {mapped_name!r} is missing"
+                elif len(candidates) == 1 and not np.isfinite(separations[candidates[0]]):
+                    reason = f"coordinates unavailable for mapped source {mapped_name!r}"
+                review_rows = candidates
             else:
+                candidates = np.flatnonzero(within_tolerance).tolist()
+                review_rows = candidates
+                if not candidates:
+                    reason = f"no catalogue source within {tolerance:g} arcsec"
+                    if not (np.isfinite(position.ra.deg) and np.isfinite(position.dec.deg)):
+                        reason = "pointing coordinates unavailable"
+
+            if len(candidates) > 1:
+                reason = "ambiguous match"
+            if reason:
+                details = []
+                for idx in review_rows:
+                    sep = separations[idx]
+                    distance = f"{sep:.3f} arcsec" if np.isfinite(sep) else "coordinates unavailable"
+                    details.append(f"{master_records[idx]['name']!r} ({distance})")
+                if details:
+                    reason = f"{reason}: {', '.join(details)}"
                 unmatched_targets.append(
-                    {
-                        "file": fpath,
-                        "name": epoch_target["name"],
-                        "ra": epoch_target.get("ra", ""),
-                        "dec": epoch_target.get("dec", ""),
-                    }
+                    {"file": fpath, "name": name, "ra": ra, "dec": dec, "reason": reason}
                 )
+                continue
+
+            idx = candidates[0]
+            record = master_records[idx]
+            sep = separations[idx]
+            d0.loc[idx, "Notes"] = _append_note(d0.loc[idx, "Notes"], f"found in {epoch_file}")
+            if mapped_name:
                 print(
-                    bred(
-                        f"Science target '{epoch_target['name']}' "
-                        f"from {os.path.basename(fpath)} not found in master list."
+                    bblue(
+                        f"Source map matched {name!r} in {epoch_file} to "
+                        f"{record['name']!r} ({sep:.3f} arcsec)."
                     )
                 )
+            pair = {
+                "sep_arcsec": sep,
+                "master_name": record["name"],
+                "epoch_name": name,
+                "epoch_file": epoch_file,
+            }
+            matched_pairs.append(pair)
+            existing_best = best_match_per_master.get(idx)
+            if existing_best is None or sep < existing_best["sep_arcsec"]:
+                best_match_per_master[idx] = {**pair, "ra_epoch": ra, "dec_epoch": dec}
 
     if unmatched_targets:
-        print("\nTargets present in epoch files but missing from the proposal catalogue:")
+        print("\nUnmatched epoch science targets for review:")
         for entry in unmatched_targets:
             print(
                 bred(
                     f" - {entry['name']} RA: {entry.get('ra','')} DEC: {entry.get('dec','')} "
-                    f"(epoch file {os.path.basename(entry['file'])})"
+                    f"(epoch file {os.path.basename(entry['file'])}): {entry['reason']}"
                 )
             )
     else:
@@ -625,13 +686,12 @@ def CheckSources(
 
     if best_match_per_master:
         print("\nClosest epoch cross-match per master source:")
-        for name in sorted(best_match_per_master.keys()):
-            info = best_match_per_master[name]
+        for info in sorted(best_match_per_master.values(), key=lambda match: match["master_name"]):
             base_str = (
                 f"{info['master_name']} (master) -> {info['epoch_name']} (epoch {info['epoch_file']}): "
-                f"{info['sep_arcsec']:.6f}\" ({info['sep_arcmin']:.4f} arcmin)"
+                f"{info['sep_arcsec']:.6f}\" ({info['sep_arcsec'] / 60:.4f} arcmin)"
             )
-            printer = bblue if info["sep_arcsec"] <= 5.0 else redtext
+            printer = bblue if info["sep_arcsec"] <= cutoff else redtext
             print(printer(base_str))
     else:
         print(bblue("\nNo matched epoch/master source pairs to report separations."))
@@ -640,23 +700,20 @@ def CheckSources(
     print("Minimum separations between matched sources and their best epoch counterpart:")
     for record in master_records:
         name = record["name"]
-        note = d0.loc[record["index"], "Notes"]
-        note = "" if p.isna(note) else note
+        idx = record["index"]
+        note = d0.loc[idx, "Notes"]
         note_entries = [entry.strip() for entry in note.split(";") if entry.strip()]
         if not note_entries:
             note_entries = [""]
 
-        min_sep = min_sep_dict[name]
-        match_info = best_match_per_master.get(name)
-        if np.isfinite(min_sep):
-            if match_info:
-                base_msg = (
-                    f"{name} [RA {record['ra']}, Dec {record['dec']}] -> "
-                    f"{match_info['epoch_name']} [RA {match_info['ra_epoch']}, Dec {match_info['dec_epoch']}] : "
-                    f"{min_sep:.6f}\" ({min_sep/60.:.4f} arcmin)"
-                )
-            else:
-                base_msg = f"{name} [RA {record['ra']}, Dec {record['dec']}] : {min_sep:.6f}\" ({min_sep/60.:.4f} arcmin)"
+        match_info = best_match_per_master.get(idx)
+        if match_info:
+            min_sep = match_info["sep_arcsec"]
+            base_msg = (
+                f"{name} [RA {record['ra']}, Dec {record['dec']}] -> "
+                f"{match_info['epoch_name']} [RA {match_info['ra_epoch']}, Dec {match_info['dec_epoch']}] : "
+                f"{min_sep:.6f}\" ({min_sep / 60:.4f} arcmin)"
+            )
             printer = bblue
         else:
             base_msg = f"{name} [RA {record['ra']}, Dec {record['dec']}] : not scheduled in supplied epochs"
@@ -676,6 +733,7 @@ def CheckSources(
 
     return {
         "unmatched_epoch_targets": [entry["name"] for entry in unmatched_targets],
+        "unmatched_epoch_target_details": unmatched_targets,
         "updated_catalogue": csv0,
         "crossmatch_extremes": crossmatch_extremes,
     }
@@ -870,6 +928,8 @@ def GetProjDuration(
     name_column: str = "",
     ra_column: str = "",
     dec_column: str = "",
+    match_tolerance_arcsec: float = DEFAULT_MATCH_TOLERANCE_ARCSEC,
+    source_map: Dict[str, str] | None = None,
 ):
     """
     Aggregate project duration, scan statistics, and target checks from JSON epochs.
@@ -881,6 +941,8 @@ def GetProjDuration(
         show_targ_scans: when True, prints each target scan duration encountered.
         show_all_scans: when True, prints every target/calibrator scan in log order.
         name_column/ra_column/dec_column: optional overrides for master CSV columns.
+        match_tolerance_arcsec: maximum angular separation for automatic matches.
+        source_map: optional mapping from renamed pointings to catalogue sources.
     """
     if not epoch_files:
         raise ValueError("No epoch JSON files were provided.")
@@ -1339,6 +1401,8 @@ def GetProjDuration(
                 ntag0=name_column,
                 ratag0=ra_column,
                 dectag0=dec_column,
+                match_tolerance_arcsec=match_tolerance_arcsec,
+                source_map=source_map,
             )
         except KeyError:
             source_check_result = CheckSources(
@@ -1347,6 +1411,8 @@ def GetProjDuration(
                 ntag0="Name",
                 ratag0="RA",
                 dectag0="DEC",
+                match_tolerance_arcsec=match_tolerance_arcsec,
+                source_map=source_map,
             )
     else:
         print(bblue("Target/master catalogue cross-match checks skipped: no master CSV available."))
@@ -1454,7 +1520,7 @@ def GetProjDuration(
                     f"-> {max_pair['master_name']} (master) = "
                     f"{_format_separation_for_summary(max_pair['sep_arcsec'])}"
                 )
-                if max_pair["sep_arcsec"] > 5.0:
+                if max_pair["sep_arcsec"] > match_tolerance_arcsec + SEPARATION_ROUNDOFF_ARCSEC:
                     print(bred(farthest_msg))
                 else:
                     print(farthest_msg)
@@ -1522,14 +1588,14 @@ def GetProjDuration(
             else:
                 print("\nLST span coverage: no valid LST start/end values available.")
         if not master_csv_available:
-            print("\nEpoch targets missing from master catalogue: skipped (no master CSV available).")
+            print("\nEpoch science targets requiring match review: skipped (no master CSV available).")
         elif unmatched_count:
             print(
-                f"\nEpoch targets missing from master catalogue: {unmatched_count} "
+                f"\nEpoch science targets requiring match review: {unmatched_count} "
                 "(see detailed listing above)."
             )
         else:
-            print("\nEpoch targets missing from master catalogue: 0")
+            print("\nEpoch science targets requiring match review: 0")
 
     # print(f"\n\n{'*' * 30}\n")
     # print("MASTER LIST contents:")
@@ -1611,6 +1677,26 @@ def _sum_requested_time(master_csv: str):
     return total_seconds
 
 
+def _read_source_map(path: str) -> Dict[str, str]:
+    """Read a CLI source map from a JSON object."""
+    def unique_entries(pairs):
+        mapping = {}
+        for name, source in pairs:
+            if name in mapping:
+                raise ValueError(f"duplicate source map entry for {name!r}")
+            mapping[name] = source
+        return mapping
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            mapping = json.load(handle, object_pairs_hook=unique_entries)
+    except (OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"could not read source map {path!r}: {exc}") from exc
+    if not isinstance(mapping, dict) or not all(isinstance(name, str) for name in mapping.values()):
+        raise argparse.ArgumentTypeError("source map must be a JSON object mapping names to names")
+    return mapping
+
+
 def parse_args():
     """Create and return the command-line interface parser."""
     parser = argparse.ArgumentParser(
@@ -1658,6 +1744,18 @@ def parse_args():
         default="",
         help="Override the master CSV column that stores DEC values.",
     )
+    parser.add_argument(
+        "--match-tolerance-arcsec",
+        type=_match_tolerance_arcsec,
+        default=DEFAULT_MATCH_TOLERANCE_ARCSEC,
+        help="Maximum separation for automatic source matches in arcseconds (default: %(default)g).",
+    )
+    parser.add_argument(
+        "--source-map",
+        type=_read_source_map,
+        metavar="JSON_FILE",
+        help="JSON mapping from renamed pointings to catalogue names for intentional grouping.",
+    )
     return parser.parse_args()
 
 
@@ -1687,6 +1785,8 @@ def main():
             name_column=args.name_column,
             ra_column=args.ra_column,
             dec_column=args.dec_column,
+            match_tolerance_arcsec=args.match_tolerance_arcsec,
+            source_map=args.source_map,
         )
     print(bblue(f"Run log saved to: {log_path}"))
 

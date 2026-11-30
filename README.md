@@ -16,8 +16,8 @@ exists so that future runs are reproducible and easy to repeat or hand over.
 - Tallies time spent on each science target and calibrator across epochs.
 - Checks that every scheduled science target in the JSON files is present in
   the master catalogue.
-- Updates the master CSV **in place** (e.g. a `Notes` column) with information
-  about which epochs each source is used in.
+- Rebuilds generated `found in` notes in the master CSV **in place** and
+  preserves manual notes.
 - Prints a human-readable summary of scan lengths and total project time.
 
 ## main script doc_string:
@@ -40,11 +40,21 @@ Example:
         --show-target-scans
 ```
 
+Automatic matches require coordinate agreement within 30 arcseconds by default.
+Set `--match-tolerance-arcsec` to change the limit. Exact normalized names
+take precedence, and a coordinate conflict on an exact name is reported for
+review. A renamed pointing automatically matches only when exactly one
+catalogue source is within tolerance. For intentional grouping, pass
+`--source-map` a JSON file whose keys are renamed pointing names and whose
+values are catalogue names. A mapping can approve a renamed pointing outside
+the tolerance when the named catalogue source is unique and has valid coordinates.
+
 ## Dependencies
 
 - Python 3.x
 - `numpy`
 - `pandas`
+- `astropy`
 
 Install them with:
 
