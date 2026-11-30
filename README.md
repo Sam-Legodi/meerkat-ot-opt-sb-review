@@ -68,10 +68,13 @@ band-filtered RA–Dec map, start-LST windows, time budgets by block and band,
 a nominal L-band/UHF integration heatmap, and a separation plot based on the
 gain calibrator that actually brackets each science scan.
 
-Use the marker toggles in the RA–Dec band overview to show or hide proposal
-sources, OPT centres, coordinate matches, confirmed members and unresolved
-candidates. Selecting a pointing shows its associations with the same
-marker shapes and colours. A dashed red line marks the 15° planning
+The RA–Dec **Pointing** dropdown lists each epoch JSON alongside **Overview**
+and the individual pointings. Select an epoch to see all its pointings,
+associations and available beam contours together. The band and scheduling
+block filters narrow the list. Marker toggles work in the overview and epoch
+views. Selecting an individual pointing shows its offsets and beam responses.
+
+A dashed red line marks the 15° planning
 guideline in the separation plot. [MeerKAT calibrator selection](https://github.com/ska-sa/astrokat/wiki/MeerKAT-calibrator-selection#creating-a-catalogue)
 
 For an approved plan or PI-verified mapping, pass `--plot-config review.json`.
