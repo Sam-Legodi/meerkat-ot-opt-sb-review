@@ -75,15 +75,15 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 </section>
 <section id="pointings">
   <h2>RA–Dec pointing map</h2>
-  <p class="hint">Toggle marker groups in the band overview or select a pointing to inspect its associations and half-power contours.</p>
+  <p class="hint">Choose an epoch JSON to see its pointings and half-power contours together. Select a pointing or click its centre for individual offsets.</p>
   <div class="controls">
     <label>Band<select id="map-band"></select></label>
     <label>Scheduling block<select id="map-block"></select></label>
     <label>Pointing<select id="map-point"></select></label>
-    <label class="check"><input id="map-zoom" type="checkbox" checked> Zoom to selected pointing</label>
+    <label class="check"><input id="map-zoom" type="checkbox" checked> Zoom to selection</label>
   </div>
   <fieldset class="marker-controls" id="map-marker-controls">
-    <legend>Show markers in overview</legend>
+    <legend>Show marker groups</legend>
     <div class="marker-choices" id="map-marker-choices"></div>
   </fieldset>
   <div class="legend" id="map-legend" hidden></div>
@@ -386,24 +386,43 @@ function mapPoints() {
     && (!$("map-block").value || String(p.block) === $("map-block").value));
 }
 function mapPointOptions() {
+  const select = $("map-point");
+  const prior = select.value;
+  const blockFilter = $("map-block").value;
+  const epochs = bandBlocks($("map-band").value).filter(block => !blockFilter || String(block.index) === blockFilter);
   const points = mapPoints().sort((a,b)=>a.name.localeCompare(b.name) || a.block-b.block);
-  options("map-point",[["","Overview"],...points.map(p=>[p.i,`${p.name} · ${compactFile(report.blocks[p.block].file)}`])],$("map-point").value);
+  const epochOptions = epochs.map(block => html("option",block.file,{value:`epoch:${block.index}`}));
+  const pointingOptions = points.map(p => html("option",`${p.name} · ${compactFile(report.blocks[p.block].file)}`,{value:p.i}));
+  select.replaceChildren(html("option","Overview",{value:""}));
+  for (const [label,items] of [["Epoch JSONs",epochOptions],["Individual pointings",pointingOptions]]) {
+    if (!items.length) continue;
+    const group = html("optgroup",null,{label});
+    group.append(...items);
+    select.append(group);
+  }
+  select.value = [...epochOptions,...pointingOptions].some(option => option.value === prior) ? prior : "";
 }
 function raOrigin(positions) {
-  const ras = [...new Set(positions.map(p=>p[0]))].sort((a,b)=>a-b);
+  const ras = [...new Set(positions.map(p=>mod(p[0],360)))].sort((a,b)=>a-b);
   const gaps = ras.map((p,i)=>(ras[i+1] ?? (ras[0]+360))-p);
   const i = gaps.indexOf(Math.max(...gaps));
   return mod(ras[i] + gaps[i]/2 + 180,360);
 }
-function beamPath(position,radius,project) {
+function beamRing(position,radius) {
   const deg = Math.PI/180;
   const a = position[0]*deg, d = position[1]*deg, r = radius*deg;
-  let path = "", lastX = null;
-  for (let i=0;i<=64;i++) {
+  return Array.from({length:65},(_,i)=>{
     const t = i/64*2*Math.PI;
-    const dd = Math.asin(Math.sin(d)*Math.cos(r)+Math.cos(d)*Math.sin(r)*Math.cos(t));
+    const sinDec = Math.sin(d)*Math.cos(r)+Math.cos(d)*Math.sin(r)*Math.cos(t);
+    const dd = Math.asin(Math.max(-1,Math.min(1,sinDec)));
     const da = Math.atan2(Math.sin(t)*Math.sin(r)*Math.cos(d),Math.cos(r)-Math.sin(d)*Math.sin(dd));
-    const [x,y] = project([(a+da)/deg,dd/deg]);
+    return [(a+da)/deg,dd/deg];
+  });
+}
+function beamPath(ring,project) {
+  let path = "", lastX = null;
+  for (const position of ring) {
+    const [x,y] = project(position);
     path += `${lastX == null || Math.abs(x-lastX)>610 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
     lastX = x;
   }
@@ -411,19 +430,26 @@ function beamPath(position,radius,project) {
 }
 function drawMap() {
   const selected = $("map-point").value;
-  const focus = selected === "" ? null : report.pointings[Number(selected)];
-  const points = mapPoints();
+  const epoch = selected.startsWith("epoch:") ? report.blocks[Number(selected.slice("epoch:".length))] : null;
+  const focus = selected && !epoch ? report.pointings[Number(selected)] : null;
+  const points = epoch ? mapPoints().filter(p=>p.block === epoch.index) : mapPoints();
   const positioned = points.filter(p=>p.position);
   const catalogue = report.catalogue.filter(s=>s.position);
-  const block = focus ? report.blocks[focus.block] : null;
+  const block = focus ? report.blocks[focus.block] : epoch;
+  const contourPoints = focus?.position ? [focus] : epoch ? positioned : [];
+  const contours = contourPoints.flatMap(point=>block.beam_radii.map((radius,i)=>({
+    name:point.name,radius,i,ring:beamRing(point.position,radius)
+  })));
   const frequencyColors = ["#61549d","#8b486e","#9f521c"];
   const shown = kind => Boolean(focus) || overviewMarkers.has(kind);
   $("map-marker-controls").hidden = Boolean(focus);
-  $("map-legend").hidden = !focus;
+  $("map-legend").hidden = !block;
   const associations = focus ? focus.links : overviewAssociations(points);
-  if (focus) {
+  if (block) {
     const frequencies = block.frequencies.map((f,i)=>[`${["Min","Mid","Max"][i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]);
     legend("map-legend",frequencies);
+  }
+  if (focus) {
     const kinds = new Set(["catalogue","point",...focus.links.map(link=>link.kind)]);
     const keys = [...kinds].map(kind=>{
       const item = html("span");
@@ -433,18 +459,30 @@ function drawMap() {
     $("map-legend").prepend(...keys);
   }
   let status = `${positioned.length}/${points.length} pointing centres and ${catalogue.length}/${report.catalogue.length} catalogue positions available.`;
+  if (epoch) {
+    status = `${epoch.file} · ${status}`;
+    if (!epoch.frequencies.length) status += " Frequency range unavailable for beam contours.";
+  }
   if (focus) status = [`${focus.name} · ${focus.status} · ${focus.scan_count ? minutes(focus.seconds) + " logged" : "Scan duration unavailable"}.`,
     focus.membership_source ? `Membership source: ${focus.membership_source}.` : "",...focus.notes].filter(Boolean).join(" ");
-  else if (!overviewMarkers.size) status += " All marker groups are hidden.";
+  else if (!overviewMarkers.size) status += contours.length ? " All markers are hidden. Beam contours are visible." : " All marker groups are hidden.";
   else status += " Associations reflect the displayed blocks. A source can have several markers.";
   set("map-status",status);
   if (!catalogue.length && !positioned.length) emptyChart("map-chart","Pointing and catalogue coordinates unavailable.");
   else {
-    const positions = [...catalogue.map(s=>s.position),...positioned.map(p=>p.position)];
+    const zoom = $("map-zoom").checked;
+    const positions = positioned.map(p=>p.position);
+    if (epoch && zoom && positions.length) {
+      for (const link of associations) {
+        const position = report.catalogue[link.source].position;
+        if (position) positions.push(position);
+      }
+      for (const contour of contours) if (contour.i === 0) positions.push(...contour.ring);
+    } else positions.push(...catalogue.map(s=>s.position));
     const centre = focus?.position?.[0] ?? raOrigin(positions);
     const wrap = r => mod(r-centre+180,360)-180;
     let ras = positions.map(p=>wrap(p[0])), decs = positions.map(p=>p[1]);
-    if (focus?.position && $("map-zoom").checked) {
+    if (focus?.position && zoom) {
       const radius = Math.max(.25,block.beam_radii[0] || 0);
       const [ra,dec] = focus.position;
       const wide = Math.min(170, radius/Math.max(.02,Math.cos(dec*Math.PI/180))*1.3);
@@ -458,7 +496,7 @@ function drawMap() {
     const yPad = Math.max(.025, (Math.max(...decs)-Math.min(...decs))*.055);
     const lo = Math.max(-180,Math.min(...ras)-xPad), hi = Math.min(180,Math.max(...ras)+xPad);
     const bottom = Math.max(-90,Math.min(...decs)-yPad), top = Math.min(90,Math.max(...decs)+yPad);
-    const root = startChart("map-chart",462,`Right ascension and declination for ${$("map-band").value}`);
+    const root = startChart("map-chart",462,`Right ascension and declination for ${epoch?.file ?? $("map-band").value}`);
     const x = scale(lo,hi,1007,64), y = scale(bottom,top,414,20);
     xGrid(root,x,ticks(lo,hi,8),20,414,"Right ascension (hours)",value=>clock(mod(value+centre,360)/15));
     for (const t of ticks(bottom,top,7)) {
@@ -476,11 +514,14 @@ function drawMap() {
         opacity:.72,"data-marker-group":"catalogue","data-tip":labelsForSource(source)
       });
     }
+    for (const {name,radius,i,ring} of contours) {
+      svg(area,"path",{d:beamPath(ring,project),stroke:frequencyColors[i],"stroke-width":epoch ? 1.3 : 1.7,
+        opacity:epoch ? .72 : 1,"stroke-dasharray":["","7 3","2 2"][i],fill:"none",
+        "data-beam-frequency-mhz":block.frequencies[i],
+        "data-tip":`${name}\n${["Min","Mid","Max"][i]} ${block.frequencies[i]} MHz · 50% power · ${fmt(radius*60,2)}′ radius`});
+    }
     if (focus?.position) {
       const [sx,sy] = project(focus.position);
-      block.beam_radii.forEach((radius,i)=>svg(area,"path",{d:beamPath(focus.position,radius,project),
-        stroke:frequencyColors[i],"stroke-width":1.7,"stroke-dasharray":["","7 3","2 2"][i],fill:"none",
-        "data-tip":`${["Min","Mid","Max"][i]} ${block.frequencies[i]} MHz · 50% power · ${fmt(radius*60,2)}′ radius`}));
       for (const link of focus.links) {
         const source = report.catalogue[link.source];
         if (!source.position) continue;
