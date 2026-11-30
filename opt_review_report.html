@@ -29,6 +29,12 @@ svg .strong{fill:var(--ink);font-weight:650} svg .grid{stroke:#dbe5ec;stroke-wid
 svg [data-tip]{cursor:help} svg .selectable{cursor:pointer}
 .legend{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--muted);margin:8px 0;font-size:.83rem}
 .legend span{display:inline-flex;align-items:center;gap:5px} .swatch{display:inline-block;width:12px;height:8px;border-radius:2px}
+.marker-controls{margin:10px 0 8px;padding:5px 10px 7px;border:1px solid var(--line);border-radius:6px}
+.marker-controls legend{padding:0 4px;color:var(--muted);font-size:.82rem;font-weight:690}
+.marker-choices{display:flex;flex-wrap:wrap;gap:2px 14px}
+.marker-choices label{display:inline-flex;flex-direction:row;align-items:center;gap:4px;min-height:28px}
+.chart-key{display:block;flex:none}
+.legend[hidden],.marker-controls[hidden]{display:none}
 .table-wrap{overflow:auto;max-height:400px;border:1px solid var(--line);border-radius:7px}
 table{border-collapse:collapse;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums}
 th,td{padding:6px 9px;text-align:left;border-bottom:1px solid #e3eaf0}
@@ -69,14 +75,18 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 </section>
 <section id="pointings">
   <h2>RA–Dec pointing map</h2>
-  <p class="hint">Select a pointing to inspect its offsets and half-power contours. Footprint candidates are unresolved.</p>
+  <p class="hint">Toggle marker groups in the band overview or select a pointing to inspect its associations and half-power contours.</p>
   <div class="controls">
     <label>Band<select id="map-band"></select></label>
     <label>Scheduling block<select id="map-block"></select></label>
     <label>Pointing<select id="map-point"></select></label>
     <label class="check"><input id="map-zoom" type="checkbox" checked> Zoom to selected pointing</label>
   </div>
-  <div class="legend" id="map-legend"></div>
+  <fieldset class="marker-controls" id="map-marker-controls">
+    <legend>Show markers in overview</legend>
+    <div class="marker-choices" id="map-marker-choices"></div>
+  </fieldset>
+  <div class="legend" id="map-legend" hidden></div>
   <p class="status" id="map-status"></p>
   <div class="chart" id="map-chart"></div>
   <p class="chart-note">Response is estimated with a circular MeerKAT cosine-taper power model. Contours mark 50% power.</p>
@@ -132,9 +142,10 @@ const report = JSON.parse(document.getElementById("report-data").textContent);
 const $ = id => document.getElementById(id);
 const colors = {
   target:"#16877a",gaincal:"#315f9b",bpcal:"#9b5a13",polcal:"#864f88",other:"#596b7e",remaining:"#b6c6d3",
-  window:"#3477a8",elevation:"#c0701a",solar:"#ae3c60",sim:"#192c45",
-  catalogue:"#58758a",point:"#29619b",direct:"#225a91",confirmed:"#027b70",candidate:"#a9681c"
+  window:"#3477a8",elevation:"#c0701a",solar:"#ae3c60",sim:"#192c45"
 };
+const gainSeparationGuideline = 15;
+const gainGuidelineColor = "#bb162b";
 const labels = {target:"Science",gaincal:"Gain",bpcal:"Bandpass",polcal:"Polarisation",other:"Unclassified track",remaining:"Remaining elapsed"};
 const roleOrder = Object.keys(labels);
 const fmt = (n, d=1) => n == null ? "Unavailable" : Number(n).toFixed(d);
@@ -303,7 +314,73 @@ function drawTimeline() {
     "No same-calibrator brackets were resolved from the scan sequence.");
 }
 
-const linkLabels = {direct:"Coordinate match",confirmed:"Confirmed member",candidate:"Unresolved candidate"};
+const mapMarkers = {
+  catalogue:{label:"Proposal source",color:"#455466"},
+  point:{label:"OPT centre",color:"#005fbd"},
+  direct:{label:"Coordinate match",color:"#7629a8"},
+  confirmed:{label:"Confirmed member",color:"#007b50"},
+  candidate:{label:"Unresolved candidate",color:"#bd5000"}
+};
+const overviewMarkers = new Set(Object.keys(mapMarkers));
+
+function mapMarker(root, x,y, kind, attrs={}, size=1) {
+  const color = mapMarkers[kind].color;
+  const style = {fill:"none",stroke:color,"stroke-width":1.7,...attrs};
+  switch (kind) {
+    case "catalogue":
+      return mark(root,x,y,3.8*size,style);
+    case "point": {
+      const r = 3.1*size;
+      return rect(root,x-r,y-r,2*r,2*r,{...style,fill:color,stroke:"#fff","stroke-width":.9});
+    }
+    case "direct": {
+      const r = 6*size;
+      return svg(root,"polygon",{points:`${x},${y-r} ${x+r},${y} ${x},${y+r} ${x-r},${y}`,...style});
+    }
+    case "confirmed": {
+      const r = 9*size;
+      return svg(root,"polygon",{points:`${x},${y-r} ${x+r},${y+r*.72} ${x-r},${y+r*.72}`,...style});
+    }
+    case "candidate": {
+      const r = 7.5*size;
+      return svg(root,"path",{d:`M${x-r},${y-r} L${x+r},${y+r} M${x-r},${y+r} L${x+r},${y-r}`,
+        "stroke-linecap":"round",...style});
+    }
+  }
+}
+
+function mapMarkerKey(parent, kind) {
+  const icon = svg(parent,"svg",{viewBox:"0 0 22 22",width:22,height:22,class:"chart-key","aria-hidden":"true"});
+  mapMarker(icon,11,11,kind);
+  parent.append(document.createTextNode(mapMarkers[kind].label));
+}
+
+function initMapMarkerToggles() {
+  for (const kind of Object.keys(mapMarkers)) {
+    const label = html("label");
+    const checkbox = html("input",null,{type:"checkbox",checked:"",value:kind,"aria-controls":"map-chart"});
+    label.append(checkbox);
+    mapMarkerKey(label,kind);
+    $("map-marker-choices").append(label);
+    checkbox.addEventListener("change",()=>{
+      if (checkbox.checked) overviewMarkers.add(kind);
+      else overviewMarkers.delete(kind);
+      drawMap();
+    });
+  }
+}
+
+function overviewAssociations(points) {
+  const associations = new Map();
+  for (const point of points) {
+    for (const link of point.links) {
+      const key = `${link.kind}:${link.source}`;
+      if (!associations.has(key)) associations.set(key,{...link,pointingNames:new Set()});
+      associations.get(key).pointingNames.add(point.name);
+    }
+  }
+  return [...associations.values()];
+}
 function mapPoints() {
   return report.pointings.map((p,i)=>({...p,i})).filter(p=>p.band === $("map-band").value
     && (!$("map-block").value || String(p.block) === $("map-block").value));
@@ -340,14 +417,26 @@ function drawMap() {
   const catalogue = report.catalogue.filter(s=>s.position);
   const block = focus ? report.blocks[focus.block] : null;
   const frequencyColors = ["#61549d","#8b486e","#9f521c"];
-  const caption = [["Proposal source",colors.catalogue],["OPT centre",colors.point],
-    ...Object.entries(linkLabels).map(([k,s])=>[s,colors[k]])];
-  if (block) block.frequencies.forEach((f,i)=>caption.push([`${["Min","Mid","Max"][i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]));
-  legend("map-legend",caption);
+  const shown = kind => Boolean(focus) || overviewMarkers.has(kind);
+  $("map-marker-controls").hidden = Boolean(focus);
+  $("map-legend").hidden = !focus;
+  const associations = focus ? focus.links : overviewAssociations(points);
+  if (focus) {
+    const frequencies = block.frequencies.map((f,i)=>[`${["Min","Mid","Max"][i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]);
+    legend("map-legend",frequencies);
+    const kinds = new Set(["catalogue","point",...focus.links.map(link=>link.kind)]);
+    const keys = [...kinds].map(kind=>{
+      const item = html("span");
+      mapMarkerKey(item,kind);
+      return item;
+    });
+    $("map-legend").prepend(...keys);
+  }
   let status = `${positioned.length}/${points.length} pointing centres and ${catalogue.length}/${report.catalogue.length} catalogue positions available.`;
   if (focus) status = [`${focus.name} · ${focus.status} · ${focus.scan_count ? minutes(focus.seconds) + " logged" : "Scan duration unavailable"}.`,
     focus.membership_source ? `Membership source: ${focus.membership_source}.` : "",...focus.notes].filter(Boolean).join(" ");
-  else status += " Select a pointing to show its frequency-labelled contours and associations.";
+  else if (!overviewMarkers.size) status += " All marker groups are hidden.";
+  else status += " Associations reflect the displayed blocks. A source can have several markers.";
   set("map-status",status);
   if (!catalogue.length && !positioned.length) emptyChart("map-chart","Pointing and catalogue coordinates unavailable.");
   else {
@@ -381,9 +470,11 @@ function drawMap() {
     const clip = svg(root,"clipPath",{id:"sky-clip"}); rect(clip,64,20,943,394);
     const area = svg(root,"g",{"clip-path":"url(#sky-clip)"});
     const project = p => [x(wrap(p[0])),y(p[1])];
-    for (const source of catalogue) {
+    for (const source of shown("catalogue") ? catalogue : []) {
       const [sx,sy] = project(source.position);
-      mark(area,sx,sy,2.7,{fill:colors.catalogue,opacity:.64,"data-tip":labelsForSource(source)});
+      mapMarker(area,sx,sy,"catalogue",{
+        opacity:.72,"data-marker-group":"catalogue","data-tip":labelsForSource(source)
+      });
     }
     if (focus?.position) {
       const [sx,sy] = project(focus.position);
@@ -394,25 +485,35 @@ function drawMap() {
         const source = report.catalogue[link.source];
         if (!source.position) continue;
         const [dx,dy] = project(source.position);
-        const tip = `${labelsForSource(source)}\n${linkLabels[link.kind]} · ${fmt(link.offset_arcmin,2)}′ offset`;
-        line(area,sx,sy,dx,dy,{stroke:colors[link.kind],"stroke-width":1.7,"stroke-dasharray":link.kind==="candidate" ? "5 3" : "", "data-tip":tip});
-        mark(area,dx,dy,5,{fill:"#fff",stroke:colors[link.kind],"stroke-width":2,"data-tip":tip});
+        const tip = `${labelsForSource(source)}\n${mapMarkers[link.kind].label} · ${fmt(link.offset_arcmin,2)}′ offset`;
+        line(area,sx,sy,dx,dy,{stroke:mapMarkers[link.kind].color,"stroke-width":1.7,
+          "stroke-dasharray":link.kind==="candidate" ? "5 3" : "", "data-tip":tip});
       }
     }
-    for (const p of positioned) {
+    for (const link of associations) {
+      const source = report.catalogue[link.source];
+      if (!shown(link.kind) || !source.position) continue;
+      const [dx,dy] = project(source.position);
+      const detail = focus
+        ? `${fmt(link.offset_arcmin,2)}′ offset`
+        : [...link.pointingNames].join(", ");
+      mapMarker(area,dx,dy,link.kind,{"data-marker-group":link.kind,
+        "data-tip":`${labelsForSource(source)}\n${mapMarkers[link.kind].label} · ${detail}`});
+    }
+    for (const p of shown("point") ? positioned : []) {
       const [px,py] = project(p.position);
       const chosen = String(p.i) === selected;
-      const marker = rect(area,px-(chosen?4:2.5),py-(chosen?4:2.5),chosen?8:5,chosen?8:5,{
-        fill:colors.point,stroke:"#fff","stroke-width":chosen?1.5:.6,class:"selectable",
+      const marker = mapMarker(area,px,py,"point",{
+        class:"selectable","data-marker-group":"point",
         opacity:focus && !chosen ? .45 : 1,"data-tip":`${p.name}\n${report.blocks[p.block].file}\n${p.status}`
-      });
+      },chosen ? 1.4 : 1);
       marker.addEventListener("click",()=>{$("map-point").value=String(p.i);drawMap();});
     }
   }
   if (focus) {
     const bands = block.frequencies.map((f,i)=>`${["Min","Mid","Max"][i]} ${fmt(f,f%1===0?0:2)} MHz response`);
     table("map-associations",["Proposal source","Association","Offset (arcmin)",...bands],focus.links.map(link=>[
-      labelsForSource(report.catalogue[link.source]),linkLabels[link.kind],fmt(link.offset_arcmin,2),
+      labelsForSource(report.catalogue[link.source]),mapMarkers[link.kind].label,fmt(link.offset_arcmin,2),
       ...block.frequencies.map((_,i)=>link.response[i] == null ? "Unavailable" : fmt(link.response[i]*100,1)+"%")
     ]),"No source associations available for this pointing.");
   } else $("map-associations").replaceChildren();
@@ -582,6 +683,13 @@ function drawGain() {
   const missingCadence = points.filter(p=>p.bracket.cadence == null).length;
   set("gain-status",`${points.length} of ${science.length} science scans have a resolved pair. ${unbracketed} lack a same-calibrator bracket, ${lackingCoords} lack usable coordinates, and ${missingCadence} plotted pairs lack timed cadence.`);
   legend("gain-legend",[...new Set(blocks.map(b=>b.band))].map(b=>[b,bandColor(b)]));
+  const guideline = `MeerKAT ${gainSeparationGuideline}° planning guideline`;
+  const guidelineStyle = {stroke:gainGuidelineColor,"stroke-width":2,"stroke-dasharray":"5 3"};
+  const guideKey = html("span");
+  const guideIcon = svg(guideKey,"svg",{viewBox:"0 0 22 10",width:22,height:10,class:"chart-key","aria-hidden":"true"});
+  line(guideIcon,1,5,21,5,guidelineStyle);
+  guideKey.append(document.createTextNode(guideline));
+  $("gain-legend").append(guideKey);
   if (!points.length) {
     emptyChart("gain-chart","A same-calibrator bracket and coordinates for both sources are required.");
     $("gain-widest").replaceChildren();
@@ -597,8 +705,8 @@ function drawGain() {
     largest.push(item);
     if (largest.length === 5) break;
   }
-  const root = startChart("gain-chart",429,"Angular separation from actual gain calibrator against elapsed cadence");
-  const maxX = Math.max(1,...points.map(p=>p.separation))*1.12;
+  const root = startChart("gain-chart",429,`Angular separation from actual gain calibrator against elapsed cadence. ${guideline}.`);
+  const maxX = Math.max(gainSeparationGuideline,...points.map(p=>p.separation))*1.12;
   const maxY = Math.max(5,...points.map(p=>(p.bracket.cadence || 0)/60))*1.12;
   const x = scale(0,maxX,70,1002), y = scale(0,maxY,338,24);
   xGrid(root,x,ticks(0,maxX,9),17,378,"Target–gain separation (degrees)");
@@ -607,6 +715,12 @@ function drawGain() {
     text(root,62,y(t)+4,String(t),{"text-anchor":"end"});
   }
   line(root,70,24,70,338,{class:"axis"});
+  const guideX = x(gainSeparationGuideline);
+  line(root,guideX,24,guideX,378,{...guidelineStyle,"data-tip":guideline,
+    "data-separation-deg":gainSeparationGuideline});
+  text(root,guideX-6,16,`${gainSeparationGuideline}° guideline`,{
+    "text-anchor":"end",style:`fill:${gainGuidelineColor};font-weight:650`
+  });
   text(root,16,197,"Gain cadence (minutes)",{transform:"rotate(-90 16 197)","text-anchor":"middle",class:"strong"});
   if (missingCadence) text(root,78,370,"Cadence unavailable",{class:"strong"});
   const py = p => p.bracket.cadence == null ? 355 : y(p.bracket.cadence/60);
@@ -640,6 +754,7 @@ blockOptions("timeline-block");
 bandOptions("map-band",false);
 for (const id of ["window-band","budget-band","gain-band"]) bandOptions(id);
 drawTimeline();
+initMapMarkerToggles();
 refreshMapFilters();
 refreshWindows();
 drawBudget();
