@@ -289,6 +289,17 @@ def _runs(edges, flags):
     return ranges
 
 
+def _note_earth_orientation(notes, times):
+    _, status = times.get_delta_ut1_utc(return_status=True)
+    estimates = (
+        (np.any(status == iers.FROM_IERS_A_PREDICTION), "Earth orientation uses bundled IERS predictions."),
+        (np.any(status < 0), "Dates outside the bundled IERS range use the nearest available Earth-orientation values."),
+    )
+    for used, note in estimates:
+        if used and note not in notes:
+            notes.append(note)
+
+
 def _window(epoch, scans, targets, start, elapsed):
     """Sample possible start times at most five sidereal minutes apart."""
     low, high = _lst_hours(epoch["lst_start"]), _lst_hours(epoch["lst_start_end"])
@@ -304,7 +315,9 @@ def _window(epoch, scans, targets, start, elapsed):
         "horizon": minimum, "notes": [],
     }
     if anchor:
-        anchor_lst = float(Time(anchor).sidereal_time("mean", longitude=MEERKAT.lon).hour)
+        anchor_time = Time(anchor)
+        anchor_lst = float(anchor_time.sidereal_time("mean", longitude=MEERKAT.lon).hour)
+        _note_earth_orientation(result["notes"], anchor_time)
         if start:
             result["simulated"] = anchor_lst
     if low is None or high is None:
@@ -326,8 +339,7 @@ def _window(epoch, scans, targets, start, elapsed):
         if len(complete) != len(scans):
             result["notes"].append(f"Elevation check covers {len(complete)} of {len(scans)} scans with timestamps and coordinates.")
         coords = SkyCoord([targets[s["target"]]["position"] for s in complete], unit="deg")
-        if anchor:
-            coords = coords.transform_to(PrecessedGeocentric(equinox=Time(anchor)))
+        coords = coords.transform_to(PrecessedGeocentric(equinox=anchor_time))
         offsets = np.array([[s["start"], (s["start"] + s["end"]) / 2, s["end"]] for s in complete])
         declinations = coords.dec.rad[None, :, None]
         hour_angles = np.deg2rad(15 * (centres[:, None, None] + offsets * SIDEREAL_RATE / 3600) - coords.ra.deg[None, :, None])
@@ -348,7 +360,8 @@ def _window(epoch, scans, targets, start, elapsed):
         start_delta = -offset if offset <= span else (low - anchor_lst + 12) % 24 - 12
         starts = start_delta + centres - low
         scan_offsets = np.linspace(0, elapsed * SIDEREAL_RATE / 3600, max(2, math.ceil(elapsed / 300) + 1))
-        times = Time(anchor) + (starts[:, None] + scan_offsets) / SIDEREAL_RATE * u.hour
+        times = anchor_time + (starts[:, None] + scan_offsets) / SIDEREAL_RATE * u.hour
+        _note_earth_orientation(result["notes"], times)
         solar = get_sun(times).transform_to(AltAz(obstime=times, location=MEERKAT)).alt.deg
         above, below = solar.max(axis=1) >= 0, solar.min(axis=1) <= 0
         result["solar"] = _runs(edges, above if night else (above & below))
@@ -605,8 +618,10 @@ def build_report_data(project, epochs, source_check, requested_seconds, config, 
 
 def write_report(path, project, epochs, source_check, requested_seconds, config, parse_position, normalize):
     with TemporaryDirectory() as cache, set_temp_cache(cache), warnings.catch_warnings(record=True) as notices:
-        with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("iers_degraded_accuracy", "ignore"):
-            report = build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize)
+        # Allow bundled predictions in offline mode even when they are past the refresh age.
+        with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
+            with iers.conf.set_temp("iers_degraded_accuracy", "ignore"):
+                report = build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize)
     if any("polar motion" in str(notice.message) or "IERS" in str(notice.message) for notice in notices):
         report["notes"].append("Sidereal and solar calculations use offline Earth-orientation estimates outside the bundled data range.")
     data = json.dumps(report, ensure_ascii=True, allow_nan=False).replace("<", r"\u003c")
