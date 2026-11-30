@@ -114,8 +114,8 @@ cosine-taper response from the [MeerKAT specifications](https://skaafrica.atlass
 The LST chart samples candidate start times and checks the timed scan
 positions against the OPT horizon. For night-only or sunrise/sunset
 constraints it uses the date in the simulation or requested UTC start and
-the Sun's geometric horizon. It marks missing inputs and any use of offline
-Earth-orientation estimates.
+the Sun's geometric horizon. The report uses bundled IERS data offline and
+labels windows that rely on Earth-orientation predictions or estimates.
 
 ## Dependencies
 

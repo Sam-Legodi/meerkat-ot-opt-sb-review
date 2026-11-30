@@ -6,17 +6,21 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from opt_review_plots import _brackets, _scan_records
+from astropy.time import Time
+from astropy.utils import iers
+
+from check_opt_json import _canonical_name, _load_epoch_json, _skycoord
+from opt_review_plots import _brackets, _scan_records, write_report
 
 
 def target(name, dec, tags, **extra):
     return {"name": name, "ra": "04:00:00", "dec": dec, "tags": tags, **extra}
 
 
-def simulation():
+def simulation(date="2024-03-20"):
     """Two science tracks with a slew between them and a shared gain bracket."""
-    start = "2024-03-20 "
     entries = [
         ("10:30:00", "Observation start up"),
         ("10:30:16", "Tracked OuterGain for 10 seconds"),
@@ -25,7 +29,7 @@ def simulation():
         ("10:33:35", "Tracked OuterGain for 10 seconds"),
         ("10:33:35", "Total observation time 215.00 sec (3.58 min)"),
     ]
-    return "\n".join(f"{start}{time}Z - {message}" for time, message in entries)
+    return "\n".join(f"{date} {time}Z - {message}" for time, message in entries)
 
 
 class ReportTests(unittest.TestCase):
@@ -117,6 +121,27 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(approved["elapsed_seconds"], data["elapsed_seconds"])
         for source in approved["catalogue"][:2]:
             self.assertEqual(source["coverage"]["UHF"], {"seconds": 120, "unresolved": []})
+
+    def test_report_uses_stale_bundled_iers_predictions_offline(self):
+        table = iers.IERS_Auto.read(iers.IERS_A_FILE)
+        prediction_start = table.meta["predictive_mjd"]
+        observation = Time(prediction_start + 1, format="mjd")
+        stale_clock = Time(prediction_start + 90, format="mjd")
+        path = self.epoch("prediction.json", "l")
+        epoch = _load_epoch_json(str(path))
+        epoch["simulation_lines"] = simulation(observation.to_datetime().date().isoformat()).splitlines()
+        report = self.folder / "OPT_SBsummary.html"
+
+        with patch.object(Time, "now", return_value=stale_clock), iers.earth_orientation_table.set(table):
+            with iers.conf.set_temp("auto_max_age", 30):
+                write_report(report, "Test proposal", [epoch], {}, None, {}, _skycoord, _canonical_name)
+                self.assertEqual(iers.conf.auto_max_age, 30)
+
+        window = self.report_data(report)["blocks"][0]["window"]
+        self.assertGreaterEqual(window["simulated"], 0)
+        self.assertLess(window["simulated"], 24)
+        self.assertIn("lowest_elevation", window)
+        self.assertEqual(window["notes"].count("Earth orientation uses bundled IERS predictions."), 1)
 
     def test_different_gain_names_do_not_form_a_bracket(self):
         records = [
