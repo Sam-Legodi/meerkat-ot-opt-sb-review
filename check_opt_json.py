@@ -20,6 +20,8 @@ import re
 import sys
 import traceback
 from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
 from typing import Dict, List, Sequence
 
 try:
@@ -235,7 +237,7 @@ def _fetch_epoch_targets(blocks: Sequence[dict]) -> List[dict]:
     """Extract per-block target metadata from an epoch JSON structure."""
     targets: List[dict] = []
     for block in blocks or []:
-        for entry in block.get("targets", []):
+        for entry in block.get("targets") or []:
             tags = _normalise_tags(entry.get("tags"))
             targets.append(
                 {
@@ -244,6 +246,7 @@ def _fetch_epoch_targets(blocks: Sequence[dict]) -> List[dict]:
                     "dec": str(entry.get("dec", "")).strip(),
                     "tags": tags,
                     "duration": float(entry.get("duration") or 0.0),
+                    "member_source_ids": entry.get("member_source_ids", entry.get("members")),
                 }
             )
     return targets
@@ -420,6 +423,8 @@ def _load_epoch_json(path: str) -> dict:
         "lst_start_end": data.get("lst_start_end"),
         "observation_type": data.get("observation_type"),
         "desired_start_time": data.get("desired_start_time"),
+        "horizon": data.get("horizon"),
+        "allocated_time_seconds": data.get("allocated_time_seconds"),
     }
 
 
@@ -514,6 +519,7 @@ def CheckSources(
     dectag0: str = "",
     match_tolerance_arcsec: float = DEFAULT_MATCH_TOLERANCE_ARCSEC,
     source_map: Dict[str, str] | None = None,
+    collect_plot_data: bool = False,
 ):
     """
     Compare the proposal master catalogue against the science targets per JSON epoch.
@@ -595,6 +601,7 @@ def CheckSources(
     unmatched_targets: List[dict] = []
     matched_pairs: List[dict] = []
     best_match_per_master: Dict[int, dict] = {}
+    plot_matches = []
 
     for fpath, targets in epoch_targets.items():
         sci_targets = [
@@ -668,6 +675,11 @@ def CheckSources(
                 "epoch_file": epoch_file,
             }
             matched_pairs.append(pair)
+            if collect_plot_data:
+                plot_matches.append({
+                    "file": fpath, "name": name, "ra": ra, "dec": dec,
+                    "catalogue_index": idx, "mapped": bool(mapped_name),
+                })
             existing_best = best_match_per_master.get(idx)
             if existing_best is None or sep < existing_best["sep_arcsec"]:
                 best_match_per_master[idx] = {**pair, "ra_epoch": ra, "dec_epoch": dec}
@@ -731,12 +743,27 @@ def CheckSources(
         max_pair = max(matched_pairs, key=lambda item: item["sep_arcsec"])
         crossmatch_extremes = {"min": min_pair, "max": max_pair}
 
-    return {
+    result = {
         "unmatched_epoch_targets": [entry["name"] for entry in unmatched_targets],
         "unmatched_epoch_target_details": unmatched_targets,
         "updated_catalogue": csv0,
         "crossmatch_extremes": crossmatch_extremes,
     }
+    if collect_plot_data:
+        id_column = next(
+            (col for col in d0.columns if re.sub(r"[\s_]+", "", col.lower()) == "sourceid"),
+            ntag0,
+        )
+        result["plot_catalogue"] = [
+            {
+                "id": d0.at[idx, id_column], "name": record["name"],
+                "position": [float(pos.ra.deg), float(pos.dec.deg)]
+                if np.isfinite(pos.ra.deg) and np.isfinite(pos.dec.deg) else None,
+            }
+            for idx, (record, pos) in enumerate(zip(master_records, master_positions))
+        ]
+        result["plot_matches"] = plot_matches
+    return result
 
 
 def _extract_tracked_duration(line: str, target: str) -> float:
@@ -930,6 +957,9 @@ def GetProjDuration(
     dec_column: str = "",
     match_tolerance_arcsec: float = DEFAULT_MATCH_TOLERANCE_ARCSEC,
     source_map: Dict[str, str] | None = None,
+    plot_path: str | None = None,
+    plot_config: dict | None = None,
+    solar_dates: tuple[date, date] | None = None,
 ):
     """
     Aggregate project duration, scan statistics, and target checks from JSON epochs.
@@ -943,6 +973,7 @@ def GetProjDuration(
         name_column/ra_column/dec_column: optional overrides for master CSV columns.
         match_tolerance_arcsec: maximum angular separation for automatic matches.
         source_map: optional mapping from renamed pointings to catalogue sources.
+        solar_dates: optional UTC range overriding each epoch's default solar search dates.
     """
     if not epoch_files:
         raise ValueError("No epoch JSON files were provided.")
@@ -1198,8 +1229,9 @@ def GetProjDuration(
             if match:
                 current_time += float(match.group(1))
 
-            if "Total observation time" in line:
-                mm = float(line.split("sec ")[1].strip("(min)"))
+            elapsed_match = re.search(r"Total observation time (\d+(?:\.\d+)?) sec(?: \((\d+(?:\.\d+)?) min\))?", line)
+            if elapsed_match:
+                mm = float(elapsed_match[2]) if elapsed_match[2] else float(elapsed_match[1]) / 60
                 Tmm += mm
                 Tth += np.nansum(np.array(lsc)) / 3600.0
                 epoch_duration_hr = mm / 60.0
@@ -1403,6 +1435,7 @@ def GetProjDuration(
                 dectag0=dec_column,
                 match_tolerance_arcsec=match_tolerance_arcsec,
                 source_map=source_map,
+                collect_plot_data=bool(plot_path),
             )
         except KeyError:
             source_check_result = CheckSources(
@@ -1413,6 +1446,7 @@ def GetProjDuration(
                 dectag0="DEC",
                 match_tolerance_arcsec=match_tolerance_arcsec,
                 source_map=source_map,
+                collect_plot_data=bool(plot_path),
             )
     else:
         print(bblue("Target/master catalogue cross-match checks skipped: no master CSV available."))
@@ -1597,6 +1631,24 @@ def GetProjDuration(
         else:
             print("\nEpoch science targets requiring match review: 0")
 
+    from opt_review_plots import (
+        MEERKAT, SIDEREAL_RATE, _lst_hours, band_name, offline_ephemeris, prepare_epoch_scans, write_report,
+    )
+    from opt_solar_review import print_solar_summary, solar_review
+
+    prepared = prepare_epoch_scans(epoch_data, _skycoord, _canonical_name)
+    with offline_ephemeris():
+        solar = solar_review(epoch_data, prepared, solar_dates, MEERKAT, band_name, _lst_hours, SIDEREAL_RATE)
+    print_solar_summary(solar)
+
+    if plot_path:
+        write_report(
+            Path(plot_path), proj_description, epoch_data, source_check_result,
+            requested_seconds, plot_config or {}, _skycoord, _canonical_name,
+            prepared=prepared, solar=solar,
+        )
+        print(f"\n[Open the interactive reviewer report]({Path(plot_path).name})")
+
     # print(f"\n\n{'*' * 30}\n")
     # print("MASTER LIST contents:")
     # print(f"{'*' * 30}\n")
@@ -1756,7 +1808,35 @@ def parse_args():
         metavar="JSON_FILE",
         help="JSON mapping from renamed pointings to catalogue names for intentional grouping.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--plots", action="store_true",
+        help="Write an interactive HTML reviewer report beside the Markdown summary.",
+    )
+    parser.add_argument(
+        "--plot-config", metavar="JSON_FILE",
+        help="Optional band-specific group membership, frequency ranges and allocations for --plots.",
+    )
+    parser.add_argument(
+        "--solar-date-range", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
+        help=(
+            "Example --solar-date-range 2028-02-01 2028-03-31. "
+            "Rank starts by solar clearance. Both dates are inclusive UTC dates in YYYY-MM-DD format. "
+            "By default, each epoch uses its saved simulation start date through seven days later."
+        ),
+    )
+    args = parser.parse_args()
+    if args.solar_date_range and args.solar_date_range[0] > args.solar_date_range[1]:
+        parser.error("--solar-date-range START must be on or before END")
+    if args.plot_config:
+        if not args.plots:
+            parser.error("--plot-config requires --plots")
+        from opt_review_plots import read_config
+
+        try:
+            args.plot_config = read_config(Path(args.plot_config))
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid plot config: {exc}")
+    return args
 
 
 def main():
@@ -1787,6 +1867,9 @@ def main():
             dec_column=args.dec_column,
             match_tolerance_arcsec=args.match_tolerance_arcsec,
             source_map=args.source_map,
+            plot_path=os.path.splitext(log_path)[0] + ".html" if args.plots else None,
+            plot_config=args.plot_config,
+            solar_dates=tuple(args.solar_date_range) if args.solar_date_range else None,
         )
     print(bblue(f"Run log saved to: {log_path}"))
 
