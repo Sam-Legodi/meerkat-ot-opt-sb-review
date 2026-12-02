@@ -7,6 +7,7 @@ import math
 import re
 import warnings
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -28,7 +29,7 @@ ROLE_TAGS = {
     "target": "target", "gaincal": "gaincal", "bpcal": "bpcal", "bandpass": "bpcal",
     "fluxcal": "bpcal", "polcal": "polcal", "polarisation": "polcal", "polarization": "polcal",
 }
-LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\s+-\s+(.+)$")
+LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+-\s+(.+)$")
 TRACK = re.compile(r"^Tracked (.+?) for (\d+(?:\.\d+)?) seconds?\b", re.I)
 INIT = re.compile(r"^Initialising Track (.+?) for \d+(?:\.\d+)? sec", re.I)
 ELAPSED = re.compile(r"\bTotal observation time\s+(\d+(?:\.\d+)?)\s+sec\b", re.I)
@@ -206,6 +207,18 @@ def _scan_records(epoch, targets, normalize):
         scan["end"] = (stamp - origin).total_seconds() if origin and stamp else None
         scan["start"] = scan["end"] - scan["duration"] if scan["end"] is not None else None
     return scans, start, origin, elapsed
+
+
+def prepare_epoch_scans(epochs, parse_position, normalize):
+    """Resolve the OPT log scans once for the solar audit and interactive report."""
+    prepared = {}
+    for epoch in epochs:
+        targets = [{
+            "name": item["name"], "position": _position(item, parse_position),
+            "roles": _roles(item["tags"]), "tags": item["tags"],
+        } for item in epoch["targets"]]
+        prepared[epoch["file"]] = (targets, *_scan_records(epoch, targets, normalize))
+    return prepared
 
 
 def _separation(a, b):
@@ -447,7 +460,9 @@ def _budget(block, config):
     }
 
 
-def build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize):
+def build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize, prepared=None):
+    if prepared is None:
+        prepared = prepare_epoch_scans(epochs, parse_position, normalize)
     catalogue = source_check.get("plot_catalogue", [])
     lookup = defaultdict(list)
     for i, source in enumerate(catalogue):
@@ -496,11 +511,7 @@ def build_report_data(project, epochs, source_check, requested_seconds, config, 
         instrument = epoch["instrument"]
         band = band_name(instrument.get("band"))
         frequencies = _frequencies(instrument, band, ranges)
-        targets = [{
-            "name": item["name"], "position": _position(item, parse_position),
-            "roles": _roles(item["tags"]),
-        } for item in epoch["targets"]]
-        scans, start, origin, elapsed = _scan_records(epoch, targets, normalize)
+        targets, scans, start, origin, elapsed = prepared[epoch["file"]]
         brackets = _brackets(scans, targets, normalize)
         block = {
             "index": len(blocks), "file": Path(epoch["file"]).name, "band": band,
@@ -616,12 +627,21 @@ def build_report_data(project, epochs, source_check, requested_seconds, config, 
     }
 
 
-def write_report(path, project, epochs, source_check, requested_seconds, config, parse_position, normalize):
+@contextmanager
+def offline_ephemeris():
     with TemporaryDirectory() as cache, set_temp_cache(cache), warnings.catch_warnings(record=True) as notices:
         # Allow bundled predictions in offline mode even when they are past the refresh age.
         with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
             with iers.conf.set_temp("iers_degraded_accuracy", "ignore"):
-                report = build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize)
+                yield notices
+
+
+def write_report(path, project, epochs, source_check, requested_seconds, config, parse_position, normalize,
+                 prepared=None, solar=None):
+    with offline_ephemeris() as notices:
+        report = build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize, prepared)
+    if solar is not None:
+        report["solar"] = solar
     if any("polar motion" in str(notice.message) or "IERS" in str(notice.message) for notice in notices):
         report["notes"].append("Sidereal and solar calculations use offline Earth-orientation estimates outside the bundled data range.")
     data = json.dumps(report, ensure_ascii=True, allow_nan=False).replace("<", r"\u003c")

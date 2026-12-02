@@ -5,14 +5,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 from astropy.time import Time
 from astropy.utils import iers
 
 from check_opt_json import _canonical_name, _load_epoch_json, _skycoord
-from opt_review_plots import _brackets, _scan_records, write_report
+from opt_review_plots import MEERKAT, SIDEREAL_RATE, _brackets, _scan_records, write_report
+from opt_solar_review import _saved_scans, _scan_minima, _utc_intervals
 
 
 def target(name, dec, tags, **extra):
@@ -87,12 +90,19 @@ class ReportTests(unittest.TestCase):
 
         config = self.folder / "config.json"
         config.write_text(json.dumps({"allocation_hours": {"blocks": {"uhf.json": 0.25}}}))
-        self.run_audit(*common, "--plots", "--plot-config", config)
+        self.run_audit(*common, "--plots", "--plot-config", config, "--solar-date-range", "2025-02-01", "2025-02-08")
         self.assertIn("(OPT_SBsummary.html)", markdown.read_text())
         data = self.report_data(report)
 
         self.assertEqual(data["science_seconds"], 480)
         self.assertEqual(data["elapsed_seconds"], 645)
+        solar = data["solar"]["epochs"]
+        self.assertEqual(len(solar), 3)
+        self.assertEqual({row["role"] for row in solar[0]["scans"]}, {"Science", "Gain"})
+        self.assertEqual(len(solar[0]["forecast"]["days"]), 8)
+        self.assertEqual(len(solar[0]["forecast"]["windows"]), 2)
+        self.assertTrue(all(row["closest_utc"] for row in solar[0]["scans"]))
+        self.assertIn("## Solar avoidance", markdown.read_text())
         by_band = {b["band"]: b for b in data["blocks"]}
         self.assertEqual(by_band["UHF"]["budget"]["allocation"], 0.25)
         self.assertTrue(by_band["L"]["window"]["wrap"])
@@ -156,6 +166,43 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([start, origin, elapsed], [None, None, None])
         self.assertEqual(_brackets(scans, records, str.lower), [])
         self.assertEqual(scans[1]["bracket_status"], "Different gain calibrators: A / B")
+
+    def test_solar_refines_between_endpoints_near_the_limit(self):
+        origin = datetime(2025, 2, 1, tzinfo=timezone.utc)
+        scan = {"start": 0, "end": 60, "position": [20, -35]}
+
+        def separations(times, positions, site):
+            offsets = (times - Time(origin)).sec
+            return 14.9995 + .00001 * (offsets - 15) ** 2
+
+        with patch("opt_solar_review._topocentric_separations", side_effect=separations) as measured:
+            [(closest, separation)] = _scan_minima(origin, [scan], limit=15, site=MEERKAT)
+        np.testing.assert_allclose((measured.call_args_list[0].args[0] - Time(origin)).sec, [0, 60], atol=1e-8)
+        self.assertEqual(closest, 15)
+        self.assertLess(separation, 15)
+
+    def test_missing_track_timestamp_remains_unverified(self):
+        targets = [{"name": "Source", "position": [20, -35], "roles": ["target"]}]
+        lines = [
+            "2025-02-01 01:00:00Z - Observation start up",
+            "2025-02-01 01:02:00 - Tracked Source for 120 seconds",
+            "2025-02-01 01:02:00Z - Total observation time 120 sec",
+        ]
+        scans = _scan_records({"simulation_lines": lines}, targets, str.lower)
+        rows, _, forecast, limit = _saved_scans((targets, *scans), "S2", MEERKAT, lines)
+        self.assertEqual(limit, 10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "Unverified")
+        self.assertIn("UTC track timestamp", rows[0]["issue"])
+        self.assertEqual(forecast, [])
+
+    def test_wrapped_lst_window_includes_both_sides_of_utc_midnight(self):
+        intervals = list(_utc_intervals(0, 23, 1, SIDEREAL_RATE))
+        self.assertEqual(len(intervals), 2)
+        self.assertEqual(intervals[0][0], 0)
+        self.assertAlmostEqual(intervals[0][1], 3600 / SIDEREAL_RATE)
+        self.assertAlmostEqual(intervals[1][0], 23 * 3600 / SIDEREAL_RATE)
+        self.assertLess(intervals[1][1], 86400)
 
 
 if __name__ == "__main__":
