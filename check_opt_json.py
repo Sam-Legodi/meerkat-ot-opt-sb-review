@@ -973,7 +973,7 @@ def GetProjDuration(
         name_column/ra_column/dec_column: optional overrides for master CSV columns.
         match_tolerance_arcsec: maximum angular separation for automatic matches.
         source_map: optional mapping from renamed pointings to catalogue sources.
-        solar_dates: optional inclusive UTC dates for the solar avoidance search.
+        solar_dates: optional UTC range overriding each epoch's default solar search dates.
     """
     if not epoch_files:
         raise ValueError("No epoch JSON files were provided.")
@@ -1819,9 +1819,9 @@ def parse_args():
     parser.add_argument(
         "--solar-date-range", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
         help=(
-            "Rank starts by solar clearance over an inclusive UTC date range. "
-            "Enter both START and END as YYYY-MM-DD, for example "
-            "--solar-date-range 2028-02-01 2028-03-31."
+            "Example --solar-date-range 2028-02-01 2028-03-31. "
+            "Rank starts by solar clearance. Both dates are inclusive UTC dates in YYYY-MM-DD format. "
+            "By default, each epoch uses its saved simulation start date through seven days later."
         ),
     )
     args = parser.parse_args()

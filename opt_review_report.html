@@ -144,7 +144,7 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
   <div class="legend" id="solar-legend"></div>
   <div class="chart" id="solar-chart"></div>
   <div id="solar-scans"></div>
-  <h3>Future starts</h3>
+  <h3>Candidate starts</h3>
   <p class="hint">Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start inside the allowed LST window.</p>
   <p class="status" id="solar-forecast-status"></p>
   <div class="chart" id="solar-forecast-chart"></div>
@@ -823,11 +823,15 @@ function solarAxes(id, description, limit, max, xValues, xDomain, xlabel, xLabel
 function drawSolarForecast(epoch) {
   const forecast = epoch.forecast;
   const valid = forecast?.days.filter(day=>day.separation_deg != null) ?? [];
+  const dateRange = epoch.forecast_dates
+    ? `Search dates ${epoch.forecast_dates[0]} through ${epoch.forecast_dates[1]} UTC.`
+    : "";
   if (!valid.length) {
-    set("solar-forecast-status",epoch.forecast_issue || (forecast
+    const message = epoch.forecast_issue || (forecast
       ? "No allowable UTC starts in the requested date range."
-      : "Set --solar-date-range START END to evaluate future starts."));
-    emptyChart("solar-forecast-chart","Future solar clearance unavailable.");
+      : "Date search unavailable.");
+    set("solar-forecast-status",[dateRange,message].filter(Boolean).join(" "));
+    emptyChart("solar-forecast-chart","Candidate solar clearance unavailable.");
     $("solar-windows").replaceChildren();
     return;
   }
@@ -837,10 +841,11 @@ function drawSolarForecast(epoch) {
   const n = days.length - 1;
   const top = forecast.windows[0];
   const status = [
+    dateRange,
     `Best daily start ${utc(peak.start_utc,0)} · ${fmt(peak.separation_deg,2)}° minimum · ${peak.source} (${peak.role}).`,
     top ? "Seven-day windows rank by the weakest daily minimum." : "No complete seven-day window in this date range."
   ];
-  set("solar-forecast-status",status.join(" "));
+  set("solar-forecast-status",status.filter(Boolean).join(" "));
   const xValues = ticks(0,n,8,Math.max(1,Math.ceil(n/8)));
   if (xValues.at(-1) !== n) xValues.push(n);
   const {root,x,y} = solarAxes("solar-forecast-chart","Best minimum Sun separation by UTC date",
