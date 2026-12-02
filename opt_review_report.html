@@ -41,6 +41,7 @@ th,td{padding:6px 9px;text-align:left;border-bottom:1px solid #e3eaf0}
 thead th{position:sticky;top:0;z-index:1;background:#edf3f8;color:#293e52}
 tbody tr:nth-child(even){background:#f8fbfd} td.num{text-align:right;white-space:nowrap}
 .empty{color:var(--muted);padding:12px}.unresolved{color:#76450d;background-image:repeating-linear-gradient(135deg,transparent 0 5px,#dfa65e4d 5px 7px)}
+.solar-violation{color:#9c172e;background:#fce8ed;font-weight:650}
 details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 .tooltip{position:fixed;z-index:3;display:none;pointer-events:none;max-width:min(340px,90vw);padding:6px 9px;background:#142e43;color:#fff;
  border-radius:5px;font-size:.8rem;white-space:pre-line;box-shadow:0 2px 8px #122b4055}
@@ -56,7 +57,7 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 <nav class="sections" aria-label="Reviewer views"><div class="shell">
   <a href="#timeline">Scan timeline</a><a href="#pointings">RA–Dec pointings</a>
   <a href="#windows">Start-LST windows</a><a href="#budget">Time budget</a>
-  <a href="#coverage">Target integration</a><a href="#gain">Gain separation</a>
+  <a href="#coverage">Target integration</a><a href="#gain">Gain separation</a><a href="#solar">Solar avoidance</a>
 </div></nav>
 <main class="shell">
 <div class="kpis" id="kpis"></div>
@@ -132,6 +133,22 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
   <div class="chart" id="gain-chart"></div>
   <p class="status" id="gain-status"></p>
   <div id="gain-widest"></div>
+</section>
+<section id="solar">
+  <h2>Solar avoidance</h2>
+  <div class="controls">
+    <label>Scheduling block<select id="solar-block"></select></label>
+    <label class="check"><input id="solar-flagged" type="checkbox"> Flagged scans only</label>
+  </div>
+  <p class="status" id="solar-status"></p>
+  <div class="legend" id="solar-legend"></div>
+  <div class="chart" id="solar-chart"></div>
+  <div id="solar-scans"></div>
+  <h3>Future starts</h3>
+  <p class="hint">Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start inside the allowed LST window.</p>
+  <p class="status" id="solar-forecast-status"></p>
+  <div class="chart" id="solar-forecast-chart"></div>
+  <div id="solar-windows"></div>
 </section>
 </main>
 <div id="tip" class="tooltip" aria-hidden="true"></div>
@@ -779,6 +796,117 @@ function drawGain() {
     largest.map((p,i)=>[String(i+1),p.scan.name,p.bracket.gain,fmt(p.separation,3),minutes(p.bracket.cadence),p.block.file]));
 }
 
+const solarRoles = {
+  Science:colors.target, Gain:colors.gaincal, Bandpass:colors.bpcal,
+  Polarisation:colors.polcal, Delay:"#47509e", Pointing:"#82651a", Unknown:colors.other
+};
+
+function solarAxes(id, description, limit, max, xValues, xDomain, xlabel, xLabel) {
+  const root = startChart(id,324,description);
+  const x = scale(...xDomain,73,1005);
+  const y = scale(0,max,274,17);
+  xGrid(root,x,xValues,17,274,xlabel,xLabel);
+  for (const tick of ticks(0,max,6)) {
+    line(root,73,y(tick),1005,y(tick),{class:"grid"});
+    text(root,64,y(tick)+4,String(tick),{"text-anchor":"end"});
+  }
+  line(root,73,17,73,274,{class:"axis"});
+  text(root,18,145,"Sun separation (degrees)",{transform:"rotate(-90 18 145)","text-anchor":"middle",class:"strong"});
+  if (limit != null) {
+    const tip = `${limit}° solar avoidance limit`;
+    line(root,73,y(limit),1005,y(limit),{stroke:gainGuidelineColor,"stroke-width":2,"stroke-dasharray":"6 4","data-tip":tip});
+    text(root,998,y(limit)-5,tip,{"text-anchor":"end",style:`fill:${gainGuidelineColor};font-weight:650`});
+  }
+  return {root,x,y};
+}
+
+function drawSolarForecast(epoch) {
+  const forecast = epoch.forecast;
+  const valid = forecast?.days.filter(day=>day.separation_deg != null) ?? [];
+  if (!valid.length) {
+    set("solar-forecast-status",epoch.forecast_issue || (forecast
+      ? "No allowable UTC starts in the requested date range."
+      : "Set --solar-date-range START END to evaluate future starts."));
+    emptyChart("solar-forecast-chart","Future solar clearance unavailable.");
+    $("solar-windows").replaceChildren();
+    return;
+  }
+  const days = forecast.days;
+  const peak = valid.reduce((best,day)=>day.separation_deg>best.separation_deg ? day : best);
+  const dateIndex = new Map(days.map((day,i)=>[day.date,i]));
+  const n = days.length - 1;
+  const top = forecast.windows[0];
+  const status = [
+    `Best daily start ${utc(peak.start_utc,0)} · ${fmt(peak.separation_deg,2)}° minimum · ${peak.source} (${peak.role}).`,
+    top ? "Seven-day windows rank by the weakest daily minimum." : "No complete seven-day window in this date range."
+  ];
+  set("solar-forecast-status",status.join(" "));
+  const xValues = ticks(0,n,8,Math.max(1,Math.ceil(n/8)));
+  if (xValues.at(-1) !== n) xValues.push(n);
+  const {root,x,y} = solarAxes("solar-forecast-chart","Best minimum Sun separation by UTC date",
+    epoch.limit_deg, Math.max(epoch.limit_deg,peak.separation_deg)*1.08,
+    xValues,n ? [0,n] : [-.5,.5],"UTC start date",i=>days[i].date);
+  if (top) {
+    const left = x(dateIndex.get(top.from)), right = x(dateIndex.get(top.to));
+    rect(root,left,17,Math.max(3,right-left),257,{fill:"#e2be52",opacity:.24,
+      "data-tip":`Top seven-day window\n${top.from} through ${top.to}`});
+  }
+  let previous;
+  for (const [i,day] of days.entries()) {
+    if (day.separation_deg == null) { previous = undefined; continue; }
+    const px = x(i), py = y(day.separation_deg);
+    if (previous) line(root,...previous,px,py,{stroke:"#297798","stroke-width":1.6});
+    mark(root,px,py,day === peak ? 5 : 2.6,{fill:day.separation_deg < epoch.limit_deg ? gainGuidelineColor : "#1d6687",
+      "data-tip":`${utc(day.start_utc,0)}\n${fmt(day.separation_deg,3)}° minimum · ${fmt(day.clearance_deg,3)}° clearance\n${day.source} (${day.role})`});
+    previous = [px,py];
+  }
+  table("solar-windows",["Ranked UTC dates","Weakest daily minimum","Weakest day start UTC and limiting source",
+    "Peak daily minimum","Peak start UTC and limiting source"],
+    forecast.windows.map(w=>[
+      `${w.from} → ${w.to}`,`${fmt(w.weakest.separation_deg,2)}°`,
+      `${utc(w.weakest.start_utc,0)} · ${w.weakest.source} (${w.weakest.role})`,
+      `${fmt(w.peak.separation_deg,2)}°`,`${utc(w.peak.start_utc,0)} · ${w.peak.source} (${w.peak.role})`
+    ]),"No complete seven-day window in this date range.");
+}
+
+function drawSolar() {
+  const epoch = report.solar?.epochs[Number($("solar-block").value)];
+  if (!epoch) {
+    set("solar-status","Solar review data unavailable.");
+    return;
+  }
+  const flagged = scan => scan.status !== "Clear" || scan.issue;
+  const scans = $("solar-flagged").checked ? epoch.scans.filter(flagged) : epoch.scans;
+  const timed = scans.filter(scan=>scan.separation_deg != null);
+  set("solar-status",[
+    `${epoch.band} · ${epoch.scans.length} logged scans · ${epoch.violations} violations · ${epoch.unverified} unverified scans.`,
+    ...epoch.notes
+  ].join(" "));
+  legend("solar-legend",[...new Set(timed.map(scan=>scan.role))].map(role=>[role,solarRoles[role]]));
+  if (timed.length) {
+    const first = Math.min(0,...timed.map(s=>s.start_seconds/60));
+    const last = Math.max(.5,...epoch.scans.map(s=>s.end_seconds/60));
+    const max = Math.max(1,epoch.limit_deg || 0,...timed.map(s=>s.separation_deg))*1.12;
+    const {root,x,y} = solarAxes("solar-chart","Minimum Sun separation during each saved scan",
+      epoch.limit_deg,max,ticks(first,last,9),[first,last],"Elapsed minutes from the saved timeline origin");
+    for (const scan of timed) {
+      const py = y(scan.separation_deg);
+      const color = solarRoles[scan.role];
+      const violation = scan.status === "Violation";
+      const stroke = violation ? gainGuidelineColor : color;
+      const tip = `${scan.source} (${scan.role})\n${utc(scan.closest_utc,0)}\n${fmt(scan.separation_deg,3)}° minimum · ${scan.status}`;
+      line(root,x(scan.start_seconds/60),py,x(scan.end_seconds/60),py,{stroke,"stroke-width":1.6,opacity:.62,"data-tip":tip});
+      mark(root,x(scan.closest_seconds/60),py,violation ? 5 : 4,{fill:color,stroke:violation ? stroke : "#fff",
+        "stroke-width":violation ? 2 : 1,"data-tip":tip});
+    }
+  } else emptyChart("solar-chart",scans.length ? "Scan separations unavailable." : "No scans match this view.");
+  table("solar-scans",["Source","Role","Closest UTC","Separation (°)","Limit (°)","Status"],scans.map(s=>[
+    s.source,s.role,utc(s.closest_utc,0),fmt(s.separation_deg,3),fmt(s.limit_deg,0),
+    {text:s.status+(s.issue ? ` · Unverified input: ${s.issue}` : ""),attrs:{class:s.status === "Violation" ? "solar-violation" : ""}}
+  ]),"No scans match this view.");
+  drawSolarForecast(epoch);
+}
+
 function refreshMapFilters() {
   blockOptions("map-block",$("map-band").value,true);
   mapPointOptions();
@@ -801,6 +929,8 @@ refreshWindows();
 drawBudget();
 drawCoverage();
 drawGain();
+blockOptions("solar-block");
+drawSolar();
 listen("timeline-block","change",drawTimeline);
 listen("map-band","change",refreshMapFilters);
 listen("map-block","change",()=>{mapPointOptions();drawMap();});
@@ -813,6 +943,8 @@ listen("budget-band","change",drawBudget);
 listen("target-filter","input",drawCoverage);
 listen("target-unresolved","change",drawCoverage);
 listen("gain-band","change",drawGain);
+listen("solar-block","change",drawSolar);
+listen("solar-flagged","change",drawSolar);
 
 document.addEventListener("pointermove",event=>{
   const datum = event.target.closest("[data-tip]");

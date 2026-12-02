@@ -20,6 +20,7 @@ import re
 import sys
 import traceback
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Dict, List, Sequence
 
@@ -236,7 +237,7 @@ def _fetch_epoch_targets(blocks: Sequence[dict]) -> List[dict]:
     """Extract per-block target metadata from an epoch JSON structure."""
     targets: List[dict] = []
     for block in blocks or []:
-        for entry in block.get("targets", []):
+        for entry in block.get("targets") or []:
             tags = _normalise_tags(entry.get("tags"))
             targets.append(
                 {
@@ -958,6 +959,7 @@ def GetProjDuration(
     source_map: Dict[str, str] | None = None,
     plot_path: str | None = None,
     plot_config: dict | None = None,
+    solar_dates: tuple[date, date] | None = None,
 ):
     """
     Aggregate project duration, scan statistics, and target checks from JSON epochs.
@@ -971,6 +973,7 @@ def GetProjDuration(
         name_column/ra_column/dec_column: optional overrides for master CSV columns.
         match_tolerance_arcsec: maximum angular separation for automatic matches.
         source_map: optional mapping from renamed pointings to catalogue sources.
+        solar_dates: optional inclusive UTC dates for the solar avoidance search.
     """
     if not epoch_files:
         raise ValueError("No epoch JSON files were provided.")
@@ -1226,8 +1229,9 @@ def GetProjDuration(
             if match:
                 current_time += float(match.group(1))
 
-            if "Total observation time" in line:
-                mm = float(line.split("sec ")[1].strip("(min)"))
+            elapsed_match = re.search(r"Total observation time (\d+(?:\.\d+)?) sec(?: \((\d+(?:\.\d+)?) min\))?", line)
+            if elapsed_match:
+                mm = float(elapsed_match[2]) if elapsed_match[2] else float(elapsed_match[1]) / 60
                 Tmm += mm
                 Tth += np.nansum(np.array(lsc)) / 3600.0
                 epoch_duration_hr = mm / 60.0
@@ -1627,12 +1631,21 @@ def GetProjDuration(
         else:
             print("\nEpoch science targets requiring match review: 0")
 
-    if plot_path:
-        from opt_review_plots import write_report
+    from opt_review_plots import (
+        MEERKAT, SIDEREAL_RATE, _lst_hours, band_name, offline_ephemeris, prepare_epoch_scans, write_report,
+    )
+    from opt_solar_review import print_solar_summary, solar_review
 
+    prepared = prepare_epoch_scans(epoch_data, _skycoord, _canonical_name)
+    with offline_ephemeris():
+        solar = solar_review(epoch_data, prepared, solar_dates, MEERKAT, band_name, _lst_hours, SIDEREAL_RATE)
+    print_solar_summary(solar)
+
+    if plot_path:
         write_report(
             Path(plot_path), proj_description, epoch_data, source_check_result,
             requested_seconds, plot_config or {}, _skycoord, _canonical_name,
+            prepared=prepared, solar=solar,
         )
         print(f"\n[Open the interactive reviewer report]({Path(plot_path).name})")
 
@@ -1803,7 +1816,13 @@ def parse_args():
         "--plot-config", metavar="JSON_FILE",
         help="Optional band-specific group membership, frequency ranges and allocations for --plots.",
     )
+    parser.add_argument(
+        "--solar-date-range", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
+        help="Search inclusive UTC dates (YYYY-MM-DD) and rank starts by solar clearance.",
+    )
     args = parser.parse_args()
+    if args.solar_date_range and args.solar_date_range[0] > args.solar_date_range[1]:
+        parser.error("--solar-date-range START must be on or before END")
     if args.plot_config:
         if not args.plots:
             parser.error("--plot-config requires --plots")
@@ -1846,6 +1865,7 @@ def main():
             source_map=args.source_map,
             plot_path=os.path.splitext(log_path)[0] + ".html" if args.plots else None,
             plot_config=args.plot_config,
+            solar_dates=tuple(args.solar_date_range) if args.solar_date_range else None,
         )
     print(bblue(f"Run log saved to: {log_path}"))
 

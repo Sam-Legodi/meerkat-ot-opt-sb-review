@@ -65,8 +65,8 @@ place, so use a copy to preserve the input catalogue.
 
 The report includes a UTC scan timeline with same-calibrator cadence, a
 band-filtered RA–Dec map, start-LST windows, time budgets by block and band,
-a nominal L-band/UHF integration heatmap, and a separation plot based on the
-gain calibrator that actually brackets each science scan.
+a nominal L-band/UHF integration heatmap, gain-calibrator separation, and
+solar avoidance for saved scans and candidate dates.
 
 The RA–Dec **Pointing** dropdown lists each epoch JSON alongside **Overview**
 and the individual pointings. Select an epoch to see all its pointings,
@@ -119,6 +119,30 @@ positions against the OPT horizon. For night-only or sunrise/sunset
 constraints it uses the date in the simulation or requested UTC start and
 the Sun's geometric horizon. The report uses bundled IERS data offline and
 labels windows that rely on Earth-orientation predictions or estimates.
+
+### Solar avoidance
+
+Each audit checks positive-duration science and calibrator tracks against
+the Sun's apparent position at MeerKAT. The scan spans the logged tracking
+duration ending at its OPT completion timestamp. Both endpoints are sampled,
+and near-limit scans are sampled more finely. The limits are 15° for UHF
+and 10° for L and S. The 10° S-band limit is the audit's review threshold.
+Incomplete inputs are marked unverified. [MeerKAT solar separation specifications](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/277315585/MeerKAT%2Bspecifications#Solar-separation)
+
+Add an inclusive UTC date range to search for better starts within each
+epoch's allowed LST window.
+
+```bash
+python check_opt_json.py --epoch-json 'epoch-*.json' --plots \
+    --solar-date-range 2028-02-01 2028-03-31
+```
+
+The search samples allowed UTC starts at up to five-minute intervals and
+refines near each day's best start. It checks the minimum Sun separation
+over the shifted science and calibration scans, then ranks rolling
+seven-day windows by their weakest daily result. Predictions use the
+saved scan offsets and an interpolated topocentric solar ephemeris.
+Re-simulate candidate starts in OPT before scheduling.
 
 ## Dependencies
 
