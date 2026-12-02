@@ -1818,7 +1818,11 @@ def parse_args():
     )
     parser.add_argument(
         "--solar-date-range", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
-        help="Search inclusive UTC dates (YYYY-MM-DD) and rank starts by solar clearance.",
+        help=(
+            "Rank starts by solar clearance over an inclusive UTC date range. "
+            "Enter both START and END as YYYY-MM-DD, for example "
+            "--solar-date-range 2028-02-01 2028-03-31."
+        ),
     )
     args = parser.parse_args()
     if args.solar_date_range and args.solar_date_range[0] > args.solar_date_range[1]:
