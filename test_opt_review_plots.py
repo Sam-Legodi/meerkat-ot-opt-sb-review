@@ -49,7 +49,7 @@ class ReportTests(unittest.TestCase):
                 ["Single", "04:00:00", "-35:00:00", "C"],
             ])
 
-    def epoch(self, filename, band, **group_fields):
+    def epoch(self, filename, band, *, simulation_date="2024-03-20", **group_fields):
         path = self.folder / filename
         path.write_text(json.dumps({
             "proposal_id": "Test proposal",
@@ -64,7 +64,7 @@ class ReportTests(unittest.TestCase):
                 target("Field Group", "-30:00:00", ["target"], **group_fields),
                 target("Single", "-35:00:00", ["target"]),
             ]}],
-            "last_simulation": simulation(),
+            "last_simulation": simulation(simulation_date),
         }), encoding="utf-8")
         return path
 
@@ -80,7 +80,7 @@ class ReportTests(unittest.TestCase):
     def test_opt_in_and_band_specific_membership(self):
         l_band = self.epoch("l.json", "l", member_source_ids=["A", "B"])
         repeated_l_band = self.epoch("l-second.json", "l")
-        uhf = self.epoch("uhf.json", "u")
+        uhf = self.epoch("uhf.json", "u", simulation_date="2024-03-27")
         common = ["--epoch-json", l_band, repeated_l_band, uhf]
         report = self.folder / "OPT_SBsummary.html"
         markdown = self.folder / "OPT_SBsummary.md"
@@ -98,6 +98,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(data["elapsed_seconds"], 645)
         solar = data["solar"]["epochs"]
         self.assertEqual(len(solar), 3)
+        self.assertTrue(all(row["forecast_dates"] == ["2025-02-01", "2025-02-08"] for row in solar))
         self.assertEqual({row["role"] for row in solar[0]["scans"]}, {"Science", "Gain"})
         self.assertEqual(len(solar[0]["forecast"]["days"]), 8)
         self.assertEqual(len(solar[0]["forecast"]["windows"]), 2)
@@ -129,8 +130,32 @@ class ReportTests(unittest.TestCase):
         approved = self.report_data(report)
         self.assertEqual(approved["science_seconds"], data["science_seconds"])
         self.assertEqual(approved["elapsed_seconds"], data["elapsed_seconds"])
+        default_dates = {epoch["file"]: epoch["forecast_dates"] for epoch in approved["solar"]["epochs"]}
+        self.assertEqual(default_dates, {
+            "l.json": ["2024-03-20", "2024-03-27"],
+            "l-second.json": ["2024-03-20", "2024-03-27"],
+            "uhf.json": ["2024-03-27", "2024-04-03"],
+        })
+        for epoch in approved["solar"]["epochs"]:
+            days = epoch["forecast"]["days"]
+            self.assertEqual([days[0]["date"], days[-1]["date"]], epoch["forecast_dates"])
+            self.assertEqual(len(days), 8)
+        self.assertIn("Date search: 2024-03-27 through 2024-04-03 UTC, inclusive.", markdown.read_text())
         for source in approved["catalogue"][:2]:
             self.assertEqual(source["coverage"]["UHF"], {"seconds": 120, "unresolved": []})
+
+    def test_default_solar_dates_require_a_saved_start(self):
+        path = self.epoch("missing-start.json", "l")
+        data = json.loads(path.read_text())
+        data["desired_start_time"] = "2024-03-20T10:30:00Z"
+        data["last_simulation"] = "\n".join(simulation().splitlines()[1:])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.run_audit("--epoch-json", path, "--plots")
+
+        epoch = self.report_data(self.folder / "OPT_SBsummary.html")["solar"]["epochs"][0]
+        self.assertIsNone(epoch["forecast_dates"])
+        self.assertIsNone(epoch["forecast"])
+        self.assertIn("Saved simulation start unavailable", epoch["forecast_issue"])
 
     def test_report_uses_stale_bundled_iers_predictions_offline(self):
         table = iers.IERS_Auto.read(iers.IERS_A_FILE)

@@ -22,6 +22,7 @@ FORECAST_EPHEMERIS_STEP_S = 600
 FORECAST_START_STEP_S = 300
 FORECAST_REFINE_STEP_S = 30
 WINDOW_DAYS = 7
+DEFAULT_DATE_SPAN_DAYS = 7
 REPORT_WINDOWS = 3
 
 ROLE_LABELS = {
@@ -276,30 +277,38 @@ def _search(grid, scans, low, high, limit, sidereal_rate):
 
 def solar_review(epochs, prepared, dates, site, receiver_band, lst_hours, sidereal_rate):
     report = []
-    search_inputs = []
+    searches_by_date_range = defaultdict(list)
     for epoch in epochs:
         file = epoch["file"]
         band = receiver_band(epoch["instrument"].get("band"))
-        rows, notes, future_scans, limit = _saved_scans(prepared[file], band, site, epoch["simulation_lines"])
+        epoch_scans = prepared[file]
+        rows, notes, future_scans, limit = _saved_scans(epoch_scans, band, site, epoch["simulation_lines"])
+        search_dates = dates
+        simulation_start = epoch_scans[2]
+        if search_dates is None and simulation_start is not None:
+            first = simulation_start.astimezone(timezone.utc).date()
+            search_dates = (first, first + timedelta(days=DEFAULT_DATE_SPAN_DAYS))
         result = {
             "file": Path(file).name, "band": band, "limit_deg": limit, "scans": rows, "notes": notes,
             "violations": sum(row["status"] == "Violation" for row in rows),
             "unverified": sum(row["status"] == "Unverified" or bool(row["issue"]) for row in rows),
+            "forecast_dates": [day.isoformat() for day in search_dates] if search_dates else None,
             "forecast": None, "forecast_issue": "",
         }
-        if dates:
-            low, high = lst_hours(epoch["lst_start"]), lst_hours(epoch["lst_start_end"])
-            if not future_scans:
-                result["forecast_issue"] = "Date search unverified. A complete timed scan sequence and band are required."
-            elif low is None or high is None:
-                result["forecast_issue"] = "Date search unverified. Allowed start-LST window unavailable."
-            else:
-                search_inputs.append((result, future_scans, low, high))
+        low, high = lst_hours(epoch["lst_start"]), lst_hours(epoch["lst_start_end"])
+        if search_dates is None:
+            result["forecast_issue"] = "Date search unverified. Saved simulation start unavailable for the default date range."
+        elif not future_scans:
+            result["forecast_issue"] = "Date search unverified. A complete timed scan sequence and band are required."
+        elif low is None or high is None:
+            result["forecast_issue"] = "Date search unverified. Allowed start-LST window unavailable."
+        else:
+            searches_by_date_range[tuple(search_dates)].append((result, future_scans, low, high))
         report.append(result)
 
-    if search_inputs:
+    for date_range, search_inputs in searches_by_date_range.items():
         max_offset = max(scan["end"] for _, scans, _, _ in search_inputs for scan in scans)
-        grid = _SolarGrid(dates, max_offset, site)
+        grid = _SolarGrid(date_range, max_offset, site)
         for result, scans, low, high in search_inputs:
             result["forecast"] = _search(grid, scans, low, high, result["limit_deg"], sidereal_rate)
     return {"epochs": report, "dates": [d.isoformat() for d in dates] if dates else None}
@@ -311,8 +320,11 @@ def print_solar_summary(review):
     print("Limits: UHF 15°, L/S 10°. Each completed scan uses the Sun at MeerKAT.")
     if dates := review["dates"]:
         print(f"Date search: {dates[0]} through {dates[1]} UTC, inclusive.")
-        print("Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start "
-              "inside the allowed LST window. Seven-day windows rank by the weakest daily result.")
+    else:
+        print(f"Default date search uses each epoch's saved simulation start date and the date "
+              f"{DEFAULT_DATE_SPAN_DAYS} days later, inclusive in UTC.")
+    print("Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start "
+          "inside the allowed LST window. Seven-day windows rank by the weakest daily result.")
 
     for epoch in review["epochs"]:
         print(f"\n### {epoch['file']} ({epoch['band']})")
@@ -330,6 +342,8 @@ def print_solar_summary(review):
             limit = f"{row['limit_deg']:g}" if row["limit_deg"] is not None else "—"
             status = row["status"] + (f" (unverified input: {row['issue']})" if row["issue"] else "")
             print(f"| {name} | {row['role']} | {closest} | {separation} | {limit} | {status} |")
+        if not dates and (date_range := epoch["forecast_dates"]):
+            print(f"\nDate search: {date_range[0]} through {date_range[1]} UTC, inclusive.")
         if epoch["forecast_issue"]:
             print(f"\n{epoch['forecast_issue']}")
         if forecast := epoch["forecast"]:

@@ -129,8 +129,10 @@ and near-limit scans are sampled more finely. The limits are 15° for UHF
 and 10° for L and S. The 10° S-band limit is the audit's review threshold.
 Incomplete inputs are marked unverified. [MeerKAT solar separation specifications](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/277315585/MeerKAT%2Bspecifications#Solar-separation)
 
-Add an inclusive UTC date range to search for better starts within each
-epoch's allowed LST window.
+By default, each epoch searches from its saved simulation start date in UTC
+through seven days later, for eight inclusive calendar dates. A saved UTC
+start is required. Use `--solar-date-range` to supply one inclusive UTC range
+for all epochs.
 
 ```bash
 python check_opt_json.py --epoch-json 'epoch-*.json' --plots \
