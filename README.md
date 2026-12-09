@@ -130,9 +130,9 @@ and 10° for L and S. The 10° S-band limit is the audit's review threshold.
 Incomplete inputs are marked unverified. [MeerKAT solar separation specifications](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/277315585/MeerKAT%2Bspecifications#Solar-separation)
 
 By default, each epoch searches from its saved simulation start date in UTC
-through seven days later, for eight inclusive calendar dates. A saved UTC
-start is required. Use `--solar-date-range` to supply one inclusive UTC range
-for all epochs.
+through the same calendar date one year later, inclusive. A 29 February
+start ends on 28 February the following year. A saved UTC start is required.
+Use `--solar-date-range` to supply one inclusive UTC range for all epochs.
 
 ```bash
 python check_opt_json.py --epoch-json 'epoch-*.json' --plots \
@@ -142,8 +142,14 @@ python check_opt_json.py --epoch-json 'epoch-*.json' --plots \
 The search samples allowed UTC starts at up to five-minute intervals and
 refines near each day's best start. It checks the minimum Sun separation
 over the shifted science and calibration scans, then ranks rolling
-seven-day windows by their weakest daily result. Predictions use the
-saved scan offsets and an interpolated topocentric solar ephemeris.
+seven-day windows by their weakest daily result. Dates from
+`obs_setup.avoid_dates` and `obs_setup.preferred_dates` appear below the
+solar scan table and on the date plot. Avoid dates are excluded from
+recommended UTC starts and seven-day windows. Preferred dates are
+annotations and have no effect on solar clearance scores. A date in both
+lists is excluded. The report accepts ISO dates and timestamps.
+
+Predictions use saved scan offsets and an interpolated topocentric solar ephemeris.
 Re-simulate candidate starts in OPT before scheduling.
 
 ## Dependencies

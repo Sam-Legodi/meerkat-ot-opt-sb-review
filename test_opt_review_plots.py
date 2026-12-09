@@ -82,15 +82,16 @@ class ReportTests(unittest.TestCase):
         repeated_l_band = self.epoch("l-second.json", "l")
         uhf = self.epoch("uhf.json", "u", simulation_date="2024-03-27")
         common = ["--epoch-json", l_band, repeated_l_band, uhf]
+        date_range = ("--solar-date-range", "2025-02-01", "2025-02-08")
         report = self.folder / "OPT_SBsummary.html"
         markdown = self.folder / "OPT_SBsummary.md"
-        self.run_audit(*common)
+        self.run_audit(*common, *date_range)
         self.assertFalse(report.exists())
         self.assertNotIn("OPT_SBsummary.html", markdown.read_text())
 
         config = self.folder / "config.json"
         config.write_text(json.dumps({"allocation_hours": {"blocks": {"uhf.json": 0.25}}}))
-        self.run_audit(*common, "--plots", "--plot-config", config, "--solar-date-range", "2025-02-01", "2025-02-08")
+        self.run_audit(*common, "--plots", "--plot-config", config, *date_range)
         self.assertIn("(OPT_SBsummary.html)", markdown.read_text())
         data = self.report_data(report)
 
@@ -126,23 +127,77 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(l_block["scans"][1]["separation"], 6.0)
 
         config.write_text(json.dumps({"group_membership": {"UHF": {"Field Group": ["A", "B"]}}}))
-        self.run_audit(*common, "--plots", "--plot-config", config)
+        self.run_audit(*common, "--plots", "--plot-config", config, *date_range)
         approved = self.report_data(report)
         self.assertEqual(approved["science_seconds"], data["science_seconds"])
         self.assertEqual(approved["elapsed_seconds"], data["elapsed_seconds"])
-        default_dates = {epoch["file"]: epoch["forecast_dates"] for epoch in approved["solar"]["epochs"]}
-        self.assertEqual(default_dates, {
-            "l.json": ["2024-03-20", "2024-03-27"],
-            "l-second.json": ["2024-03-20", "2024-03-27"],
-            "uhf.json": ["2024-03-27", "2024-04-03"],
-        })
-        for epoch in approved["solar"]["epochs"]:
-            days = epoch["forecast"]["days"]
-            self.assertEqual([days[0]["date"], days[-1]["date"]], epoch["forecast_dates"])
-            self.assertEqual(len(days), 8)
-        self.assertIn("Date search: 2024-03-27 through 2024-04-03 UTC, inclusive.", markdown.read_text())
         for source in approved["catalogue"][:2]:
             self.assertEqual(source["coverage"]["UHF"], {"seconds": 120, "unresolved": []})
+
+    def test_default_solar_dates_use_a_calendar_year_per_epoch(self):
+        leap = self.epoch("leap.json", "l", simulation_date="2024-03-01")
+        data = json.loads(leap.read_text())
+        data["last_simulation"] = data["last_simulation"].replace(" 10:", " 00:").replace("Z -", "+02:00 -")
+        leap.write_text(json.dumps(data), encoding="utf-8")
+
+        other = self.epoch("other.json", "u", simulation_date="2024-03-02")
+        self.run_audit("--epoch-json", leap, other, "--plots")
+
+        solar = self.report_data(self.folder / "OPT_SBsummary.html")["solar"]
+        epochs = {epoch["file"]: epoch for epoch in solar["epochs"]}
+        self.assertEqual(epochs["leap.json"]["forecast_dates"], ["2024-02-29", "2025-02-28"])
+        self.assertEqual(epochs["other.json"]["forecast_dates"], ["2024-03-02", "2025-03-02"])
+        for epoch in epochs.values():
+            days = epoch["forecast"]["days"]
+            self.assertEqual([days[0]["date"], days[-1]["date"]], epoch["forecast_dates"])
+            self.assertEqual(len(days), 366)
+        self.assertIn("Date search: 2024-02-29 through 2025-02-28 UTC, inclusive.",
+                      (self.folder / "OPT_SBsummary.md").read_text())
+
+    def test_solar_scheduling_dates_exclude_avoid_dates_without_rescoring(self):
+        path = self.epoch("scheduling.json", "l")
+        options = ("--plots", "--solar-date-range", "2025-02-01", "2025-02-15")
+        report = self.folder / "OPT_SBsummary.html"
+        self.run_audit("--epoch-json", path, *options)
+        baseline = self.report_data(report)["solar"]["epochs"][0]["forecast"]["days"]
+        avoided = max(baseline, key=lambda day: day["separation_deg"])["date"]
+        eligible = [day for day in baseline if day["date"] != avoided]
+        preferred = min(eligible, key=lambda day: day["separation_deg"])["date"]
+
+        data = json.loads(path.read_text())
+        data["obs_setup"]["avoid_dates"] = [f"{avoided}T02:00:00+02:00", "2025-01-31", avoided]
+        data["obs_setup"]["preferred_dates"] = [preferred, avoided, "invalid"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        blocked = self.epoch("blocked.json", "l")
+        blocked_data = json.loads(blocked.read_text())
+        blocked_data["obs_setup"]["avoid_dates"] = [day["date"] for day in baseline]
+        blocked.write_text(json.dumps(blocked_data), encoding="utf-8")
+        self.run_audit("--epoch-json", path, blocked, *options)
+
+        solar = self.report_data(report)["solar"]
+        epochs = {epoch["file"]: epoch for epoch in solar["epochs"]}
+        epoch = epochs["scheduling.json"]
+        self.assertEqual(epoch["avoid_dates"], ["2025-01-31", avoided])
+        self.assertEqual(epoch["preferred_dates"], sorted([preferred, avoided]))
+        self.assertTrue(epoch["schedule_date_notes"])
+        forecast = epoch["forecast"]
+        self.assertEqual([day["separation_deg"] for day in forecast["days"]],
+                         [day["separation_deg"] for day in baseline])
+        avoided_day = next(day for day in forecast["days"] if day["date"] == avoided)
+        self.assertTrue(avoided_day["avoided"])
+        self.assertIsNone(avoided_day["start_utc"])
+        self.assertEqual(forecast["best"]["date"], max(eligible, key=lambda day: day["separation_deg"])["date"])
+        self.assertTrue(forecast["windows"])
+        self.assertTrue(all(not (window["from"] <= avoided <= window["to"]) for window in forecast["windows"]))
+        self.assertIsNone(epochs["blocked.json"]["forecast"]["best"])
+        self.assertEqual(epochs["blocked.json"]["forecast"]["windows"], [])
+
+        markdown = (self.folder / "OPT_SBsummary.md").read_text().split("### scheduling.json", 1)[1]
+        self.assertIn(f"| {avoided} | Avoid and preferred (excluded) |", markdown)
+        self.assertIn(f"| {preferred} | Preferred |", markdown)
+        self.assertIn("| 2025-01-31 | Avoid |", markdown)
+        self.assertLess(markdown.index("| Source | Role |"), markdown.index(f"| {avoided} |"))
 
     def test_default_solar_dates_require_a_saved_start(self):
         path = self.epoch("missing-start.json", "l")

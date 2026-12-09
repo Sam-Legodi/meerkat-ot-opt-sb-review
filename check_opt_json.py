@@ -1821,7 +1821,7 @@ def parse_args():
         help=(
             "Example --solar-date-range 2028-02-01 2028-03-31. "
             "Rank starts by solar clearance. Both dates are inclusive UTC dates in YYYY-MM-DD format. "
-            "By default, each epoch uses its saved simulation start date through seven days later."
+            "By default, each epoch searches from its saved simulation UTC date through one calendar year later."
         ),
     )
     args = parser.parse_args()

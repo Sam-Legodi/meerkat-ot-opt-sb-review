@@ -144,9 +144,13 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
   <div class="legend" id="solar-legend"></div>
   <div class="chart" id="solar-chart"></div>
   <div id="solar-scans"></div>
+  <h3>Scheduling dates</h3>
+  <div id="solar-schedule-dates"></div>
+  <p class="status" id="solar-schedule-date-notes" hidden></p>
   <h3>Candidate starts</h3>
-  <p class="hint">Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start inside the allowed LST window.</p>
+  <p class="hint">Estimates use saved scan offsets. Re-simulate candidate starts in OPT. For each eligible UTC date, the search uses the best start inside the allowed LST window.</p>
   <p class="status" id="solar-forecast-status"></p>
+  <div class="legend" id="solar-forecast-legend" hidden></div>
   <div class="chart" id="solar-forecast-chart"></div>
   <div id="solar-windows"></div>
 </section>
@@ -800,6 +804,7 @@ const solarRoles = {
   Science:colors.target, Gain:colors.gaincal, Bandpass:colors.bpcal,
   Polarisation:colors.polcal, Delay:"#47509e", Pointing:"#82651a", Unknown:colors.other
 };
+const solarDateColors = {avoid:"#a64a15", preferred:"#6545a1"};
 
 function solarAxes(id, description, limit, max, xValues, xDomain, xlabel, xLabel) {
   const root = startChart(id,324,description);
@@ -820,12 +825,36 @@ function solarAxes(id, description, limit, max, xValues, xDomain, xlabel, xLabel
   return {root,x,y};
 }
 
-function drawSolarForecast(epoch) {
+function solarDateMarker(root, x, y, kind, tip="") {
+  const preferred = kind === "preferred";
+  const d = preferred
+    ? `M${x} ${y-6} L${x+6} ${y} ${x} ${y+6} ${x-6} ${y} Z`
+    : `M${x-3.5} ${y-3.5} L${x+3.5} ${y+3.5} M${x-3.5} ${y+3.5} L${x+3.5} ${y-3.5}`;
+  svg(root,"path",{d,fill:preferred ? "#fff" : "none",stroke:solarDateColors[kind],
+    "stroke-width":1.8,"stroke-linecap":"round","stroke-linejoin":"round",...(tip ? {"data-tip":tip} : {})});
+}
+
+function drawSolarScheduleDates(epoch, avoid, preferred) {
+  const dates = [...new Set([...avoid, ...preferred])].sort();
+  const range = epoch.forecast_dates;
+  const notes = epoch.schedule_date_notes ?? [];
+  table("solar-schedule-dates",["UTC date","Avoid","Preferred","Search range"], dates.map(date=>[
+    date,avoid.has(date) ? "Yes, excluded" : "—",preferred.has(date) ? "Yes" : "—",
+    range ? (date >= range[0] && date <= range[1] ? "In range" : "Outside range") : "Unavailable"
+  ]),notes.length ? "No readable avoid or preferred dates." : "No avoid or preferred dates supplied.");
+  set("solar-schedule-date-notes",notes.join(" "));
+  $("solar-schedule-date-notes").hidden = !notes.length;
+}
+
+function drawSolarForecast(epoch, avoid, preferred) {
   const forecast = epoch.forecast;
   const valid = forecast?.days.filter(day=>day.separation_deg != null) ?? [];
   const dateRange = epoch.forecast_dates
     ? `Search dates ${epoch.forecast_dates[0]} through ${epoch.forecast_dates[1]} UTC.`
     : "";
+  const forecastLegend = $("solar-forecast-legend");
+  forecastLegend.replaceChildren();
+  forecastLegend.hidden = true;
   if (!valid.length) {
     const message = epoch.forecast_issue || (forecast
       ? "No allowable UTC starts in the requested date range."
@@ -836,34 +865,69 @@ function drawSolarForecast(epoch) {
     return;
   }
   const days = forecast.days;
-  const peak = valid.reduce((best,day)=>day.separation_deg>best.separation_deg ? day : best);
+  const peak = forecast.best;
+  const yMax = valid.reduce((max,day)=>Math.max(max,day.separation_deg),epoch.limit_deg ?? 0);
   const dateIndex = new Map(days.map((day,i)=>[day.date,i]));
   const n = days.length - 1;
   const top = forecast.windows[0];
+  const preference = peak && preferred.has(peak.date) ? " · Preferred date" : "";
   const status = [
     dateRange,
-    `Best daily start ${utc(peak.start_utc,0)} · ${fmt(peak.separation_deg,2)}° minimum · ${peak.source} (${peak.role}).`,
-    top ? "Seven-day windows rank by the weakest daily minimum." : "No complete seven-day window in this date range."
+    peak ? `Best daily start ${utc(peak.start_utc,0)} · ${fmt(peak.separation_deg,2)}° minimum · ${peak.source} (${peak.role})${preference}.`
+      : "No eligible daily starts in this date range.",
+    top ? "Seven-day windows rank by the weakest daily minimum." : "No eligible seven-day window in this date range."
   ];
   set("solar-forecast-status",status.filter(Boolean).join(" "));
+  const markers = [
+    ["avoid","Avoid date (excluded)",days.some(day=>day.avoided || avoid.has(day.date))],
+    ["preferred","Preferred date",days.some(day=>preferred.has(day.date))]
+  ];
+  for (const [kind,caption,shown] of markers) {
+    if (!shown) continue;
+    const item = html("span");
+    const icon = svg(item,"svg",{viewBox:"0 0 16 16",width:16,height:16,"aria-hidden":"true"});
+    solarDateMarker(icon,8,8,kind);
+    item.append(document.createTextNode(caption));
+    forecastLegend.append(item);
+    forecastLegend.hidden = false;
+  }
   const xValues = ticks(0,n,8,Math.max(1,Math.ceil(n/8)));
   if (xValues.at(-1) !== n) xValues.push(n);
-  const {root,x,y} = solarAxes("solar-forecast-chart","Best minimum Sun separation by UTC date",
-    epoch.limit_deg, Math.max(epoch.limit_deg,peak.separation_deg)*1.08,
+  const {root,x,y} = solarAxes("solar-forecast-chart",
+    "Best minimum Sun separation by UTC date. Crosses mark excluded avoid dates. Diamonds mark preferred dates.",
+    epoch.limit_deg,yMax*1.08,
     xValues,n ? [0,n] : [-.5,.5],"UTC start date",i=>days[i].date);
   if (top) {
     const left = x(dateIndex.get(top.from)), right = x(dateIndex.get(top.to));
     rect(root,left,17,Math.max(3,right-left),257,{fill:"#e2be52",opacity:.24,
       "data-tip":`Top seven-day window\n${top.from} through ${top.to}`});
   }
+  const trend = svg(root,"g");
+  const points = svg(root,"g");
   let previous;
   for (const [i,day] of days.entries()) {
-    if (day.separation_deg == null) { previous = undefined; continue; }
-    const px = x(i), py = y(day.separation_deg);
-    if (previous) line(root,...previous,px,py,{stroke:"#297798","stroke-width":1.6});
-    mark(root,px,py,day === peak ? 5 : 2.6,{fill:day.separation_deg < epoch.limit_deg ? gainGuidelineColor : "#1d6687",
-      "data-tip":`${utc(day.start_utc,0)}\n${fmt(day.separation_deg,3)}° minimum · ${fmt(day.clearance_deg,3)}° clearance\n${day.source} (${day.role})`});
-    previous = [px,py];
+    const px = x(i);
+    const hasSeparation = day.separation_deg != null;
+    const py = hasSeparation ? y(day.separation_deg) : 25;
+    const avoided = day.avoided || avoid.has(day.date);
+    const isPreferred = preferred.has(day.date);
+    if (hasSeparation && previous) line(trend,...previous,px,py,{stroke:"#297798","stroke-width":1.6});
+    previous = hasSeparation ? [px,py] : undefined;
+    if (!hasSeparation && !avoided && !isPreferred) continue;
+    const tip = [
+      !avoided && day.start_utc ? utc(day.start_utc,0) : `${day.date} UTC`,
+      ...(hasSeparation ? [`${fmt(day.separation_deg,3)}° minimum · ${fmt(day.clearance_deg,3)}° clearance`,`${day.source} (${day.role})`]
+        : ["Solar clearance unavailable"]),
+      avoided ? "Avoid date (excluded from recommendations)" : "",
+      isPreferred ? "Preferred date" : ""
+    ].filter(Boolean).join("\n");
+    if (isPreferred) solarDateMarker(points,px,py,"preferred",tip);
+    if (avoided) solarDateMarker(points,px,py,"avoid",tip);
+    const isBest = day.date === peak?.date;
+    if (!avoided && (!isPreferred || isBest)) {
+      mark(points,px,py,isBest && !isPreferred ? 5 : 2.6,{
+        fill:day.separation_deg < epoch.limit_deg ? gainGuidelineColor : "#1d6687","data-tip":tip});
+    }
   }
   table("solar-windows",["Ranked UTC dates","Weakest daily minimum","Weakest day start UTC and limiting source",
     "Peak daily minimum","Peak start UTC and limiting source"],
@@ -871,7 +935,7 @@ function drawSolarForecast(epoch) {
       `${w.from} → ${w.to}`,`${fmt(w.weakest.separation_deg,2)}°`,
       `${utc(w.weakest.start_utc,0)} · ${w.weakest.source} (${w.weakest.role})`,
       `${fmt(w.peak.separation_deg,2)}°`,`${utc(w.peak.start_utc,0)} · ${w.peak.source} (${w.peak.role})`
-    ]),"No complete seven-day window in this date range.");
+    ]),"No eligible seven-day window in this date range.");
 }
 
 function drawSolar() {
@@ -909,7 +973,9 @@ function drawSolar() {
     s.source,s.role,utc(s.closest_utc,0),fmt(s.separation_deg,3),fmt(s.limit_deg,0),
     {text:s.status+(s.issue ? ` · Unverified input: ${s.issue}` : ""),attrs:{class:s.status === "Violation" ? "solar-violation" : ""}}
   ]),"No scans match this view.");
-  drawSolarForecast(epoch);
+  const avoid = new Set(epoch.avoid_dates ?? []), preferred = new Set(epoch.preferred_dates ?? []);
+  drawSolarScheduleDates(epoch,avoid,preferred);
+  drawSolarForecast(epoch,avoid,preferred);
 }
 
 function refreshMapFilters() {

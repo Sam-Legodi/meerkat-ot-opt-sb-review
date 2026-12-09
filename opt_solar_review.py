@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from math import ceil
 from pathlib import Path
 
@@ -22,7 +22,6 @@ FORECAST_EPHEMERIS_STEP_S = 600
 FORECAST_START_STEP_S = 300
 FORECAST_REFINE_STEP_S = 30
 WINDOW_DAYS = 7
-DEFAULT_DATE_SPAN_DAYS = 7
 REPORT_WINDOWS = 3
 
 ROLE_LABELS = {
@@ -47,6 +46,41 @@ def _samples(first, last, step):
 
 def _utc_text(value):
     return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _one_year_after(day):
+    last_day = 28 if (day.month, day.day) == (2, 29) else day.day
+    return day.replace(year=day.year + 1, day=last_day)
+
+
+def _scheduling_dates(value):
+    """Normalise OPT date strings and ISO timestamps to unique UTC dates."""
+    if value is None:
+        return [], 0
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return [], 1
+    dates = set()
+    invalid = 0
+    for item in value:
+        if not isinstance(item, str):
+            invalid += 1
+            continue
+        stamp = item.strip()
+        try:
+            day = date.fromisoformat(stamp)
+        except ValueError:
+            try:
+                moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                invalid += 1
+                continue
+            if moment.tzinfo is not None:
+                moment = moment.astimezone(timezone.utc)
+            day = moment.date()
+        dates.add(day.isoformat())
+    return sorted(dates), invalid
 
 
 def _topocentric_separations(times, positions, site):
@@ -214,11 +248,15 @@ def _utc_intervals(lst0, low, high, sidereal_rate):
             yield start, end
 
 
+def _eligible(day):
+    return day["separation_deg"] is not None and not day.get("avoided")
+
+
 def _strongest_windows(days):
     windows = []
     for i in range(len(days) - WINDOW_DAYS + 1):
         span = days[i:i + WINDOW_DAYS]
-        if any(day["separation_deg"] is None for day in span):
+        if not all(_eligible(day) for day in span):
             continue
         weakest = min(span, key=lambda day: day["separation_deg"])
         peak = max(span, key=lambda day: day["separation_deg"])
@@ -230,7 +268,7 @@ def _strongest_windows(days):
     return windows[:REPORT_WINDOWS]
 
 
-def _search(grid, scans, low, high, limit, sidereal_rate):
+def _search(grid, scans, low, high, limit, sidereal_rate, avoid_dates, date_range):
     # Endpoints and at least one interior sample per scan. The 5-minute cap
     # also covers long tracks when shifting the complete scan sequence.
     samples = [_samples(s["start"], s["end"], min(300, s["duration"] / 2)) for s in scans]
@@ -239,10 +277,15 @@ def _search(grid, scans, low, high, limit, sidereal_rate):
     coords = SkyCoord([scan["position"] for scan in scans], unit="deg")
     positions = coords.cartesian.xyz.value.T[scan_index]
     result = []
-    for day, base, lst0 in zip(grid.days, grid.day_seconds, grid.lst_at_midnight):
+    first, last = date_range
+    offset = (first - grid.days[0]).days
+    grid_slice = slice(offset, offset + (last - first).days + 1)
+    for day, base, lst0 in zip(grid.days[grid_slice], grid.day_seconds[grid_slice], grid.lst_at_midnight[grid_slice]):
+        day_text = day.isoformat()
+        avoided = day_text in avoid_dates
         intervals = list(_utc_intervals(lst0, low, high, sidereal_rate))
         if not intervals:
-            result.append({"date": day.isoformat(), "separation_deg": None})
+            result.append({"date": day_text, "separation_deg": None, "start_utc": None, "avoided": avoided})
             continue
         candidates = np.concatenate([_samples(a, b, FORECAST_START_STEP_S) for a, b in intervals])
         dots, limiting = grid.score(base + candidates, offsets, positions)
@@ -267,12 +310,25 @@ def _search(grid, scans, low, high, limit, sidereal_rate):
         scan = scans[scan_index[sample]]
         separation = float(np.degrees(np.arccos(np.clip(dot, -1, 1))))
         result.append({
-            "date": day.isoformat(),
-            "start_utc": _utc_text(grid.origin + timedelta(seconds=float(base + start))),
+            "date": day_text, "avoided": avoided,
+            "start_utc": None if avoided else _utc_text(grid.origin + timedelta(seconds=float(base + start))),
             "source": scan["name"], "role": ROLE_LABELS[scan["role"]],
             "separation_deg": separation, "clearance_deg": separation - limit,
         })
-    return {"days": result, "windows": _strongest_windows(result)}
+    best = max((day for day in result if _eligible(day)), key=lambda day: day["separation_deg"], default=None)
+    return {"days": result, "best": best, "windows": _strongest_windows(result)}
+
+
+def _overlapping_ranges(date_ranges):
+    batch = []
+    for span in sorted(date_ranges):
+        if batch and span[0] > latest:
+            yield batch
+            batch = []
+        latest = max(latest, span[1]) if batch else span[1]
+        batch.append(span)
+    if batch:
+        yield batch
 
 
 def solar_review(epochs, prepared, dates, site, receiver_band, lst_hours, sidereal_rate):
@@ -283,15 +339,25 @@ def solar_review(epochs, prepared, dates, site, receiver_band, lst_hours, sidere
         band = receiver_band(epoch["instrument"].get("band"))
         epoch_scans = prepared[file]
         rows, notes, future_scans, limit = _saved_scans(epoch_scans, band, site, epoch["simulation_lines"])
+        setup = epoch.get("obs_setup") or {}
+        avoid_dates, invalid_avoid = _scheduling_dates(setup.get("avoid_dates"))
+        preferred_dates, invalid_preferred = _scheduling_dates(setup.get("preferred_dates"))
+        schedule_date_notes = [
+            f"Could not read {count} {field} value(s) as ISO dates."
+            for field, count in (("avoid_dates", invalid_avoid), ("preferred_dates", invalid_preferred))
+            if count
+        ]
         search_dates = dates
         simulation_start = epoch_scans[2]
         if search_dates is None and simulation_start is not None:
             first = simulation_start.astimezone(timezone.utc).date()
-            search_dates = (first, first + timedelta(days=DEFAULT_DATE_SPAN_DAYS))
+            search_dates = (first, _one_year_after(first))
         result = {
             "file": Path(file).name, "band": band, "limit_deg": limit, "scans": rows, "notes": notes,
             "violations": sum(row["status"] == "Violation" for row in rows),
             "unverified": sum(row["status"] == "Unverified" or bool(row["issue"]) for row in rows),
+            "avoid_dates": avoid_dates, "preferred_dates": preferred_dates,
+            "schedule_date_notes": schedule_date_notes,
             "forecast_dates": [day.isoformat() for day in search_dates] if search_dates else None,
             "forecast": None, "forecast_issue": "",
         }
@@ -306,11 +372,19 @@ def solar_review(epochs, prepared, dates, site, receiver_band, lst_hours, sidere
             searches_by_date_range[tuple(search_dates)].append((result, future_scans, low, high))
         report.append(result)
 
-    for date_range, search_inputs in searches_by_date_range.items():
-        max_offset = max(scan["end"] for _, scans, _, _ in search_inputs for scan in scans)
-        grid = _SolarGrid(date_range, max_offset, site)
-        for result, scans, low, high in search_inputs:
-            result["forecast"] = _search(grid, scans, low, high, result["limit_deg"], sidereal_rate)
+    for batch in _overlapping_ranges(searches_by_date_range):
+        # Overlapping year-long searches can share one ephemeris while keeping
+        # their own date bounds for the recommendations.
+        grid_bounds = (batch[0][0], max(span[1] for span in batch))
+        max_offset = max(
+            scan["end"] for span in batch for _, scans, _, _ in searches_by_date_range[span] for scan in scans
+        )
+        grid = _SolarGrid(grid_bounds, max_offset, site)
+        for span in batch:
+            for result, scans, low, high in searches_by_date_range[span]:
+                result["forecast"] = _search(
+                    grid, scans, low, high, result["limit_deg"], sidereal_rate, set(result["avoid_dates"]), span,
+                )
     return {"epochs": report, "dates": [d.isoformat() for d in dates] if dates else None}
 
 
@@ -321,10 +395,11 @@ def print_solar_summary(review):
     if dates := review["dates"]:
         print(f"Date search: {dates[0]} through {dates[1]} UTC, inclusive.")
     else:
-        print(f"Default date search uses each epoch's saved simulation start date and the date "
-              f"{DEFAULT_DATE_SPAN_DAYS} days later, inclusive in UTC.")
+        print("Default date search starts on each epoch's saved simulation UTC date "
+              "and ends one calendar year later, inclusive.")
     print("Estimates based on saved scan offsets for OPT re-simulation. Each UTC date uses its best start "
-          "inside the allowed LST window. Seven-day windows rank by the weakest daily result.")
+          "inside the allowed LST window. Avoid dates are excluded from recommendations. "
+          "Preferred dates are marked. Seven-day windows rank by the weakest daily result.")
 
     for epoch in review["epochs"]:
         print(f"\n### {epoch['file']} ({epoch['band']})")
@@ -342,21 +417,39 @@ def print_solar_summary(review):
             limit = f"{row['limit_deg']:g}" if row["limit_deg"] is not None else "—"
             status = row["status"] + (f" (unverified input: {row['issue']})" if row["issue"] else "")
             print(f"| {name} | {row['role']} | {closest} | {separation} | {limit} | {status} |")
+        avoid = set(epoch["avoid_dates"])
+        preferred = set(epoch["preferred_dates"])
+        print("\n#### Scheduling dates\n")
+        print("| UTC date | OPT scheduling preference |")
+        print("|---|---|")
+        date_labels = {
+            (True, False): "Avoid",
+            (False, True): "Preferred",
+            (True, True): "Avoid and preferred (excluded)",
+        }
+        if not (avoid or preferred):
+            empty = "No readable dates" if epoch["schedule_date_notes"] else "No dates supplied"
+            print(f"| — | {empty} |")
+        for day in sorted(avoid | preferred):
+            print(f"| {day} | {date_labels[day in avoid, day in preferred]} |")
+        for note in epoch["schedule_date_notes"]:
+            print(f"\n- {note}")
         if not dates and (date_range := epoch["forecast_dates"]):
             print(f"\nDate search: {date_range[0]} through {date_range[1]} UTC, inclusive.")
         if epoch["forecast_issue"]:
             print(f"\n{epoch['forecast_issue']}")
         if forecast := epoch["forecast"]:
-            best = max((day for day in forecast["days"] if day["separation_deg"] is not None),
-                       key=lambda day: day["separation_deg"], default=None)
+            best = forecast["best"]
             if best:
-                print(f"\nBest date: {best['start_utc']} · {best['separation_deg']:.2f}° minimum · {best['source']} ({best['role']}).")
+                preference = " · Preferred" if best["date"] in preferred else ""
+                print(f"\nBest date: {best['start_utc']} · {best['separation_deg']:.2f}° minimum · "
+                      f"{best['source']} ({best['role']}){preference}.")
             else:
-                print("\nNo allowable UTC starts in the requested range.")
+                print("\nNo recommendable UTC starts in the date range.")
             for window in forecast["windows"]:
                 low, peak = window["weakest"], window["peak"]
                 print(f"- {window['from']} to {window['to']}: weakest date {low['start_utc']} "
                       f"at {low['separation_deg']:.2f}° ({low['source']}); peak {peak['start_utc']} "
                       f"at {peak['separation_deg']:.2f}° ({peak['source']}).")
             if not forecast["windows"]:
-                print("- No complete seven-day window in this date range.")
+                print("- No eligible seven-day window in this date range.")
