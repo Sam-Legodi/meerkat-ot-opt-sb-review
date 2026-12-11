@@ -8,14 +8,14 @@ import re
 import warnings
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
 from astropy import units as u
 from astropy.config.paths import set_temp_cache
-from astropy.coordinates import AltAz, EarthLocation, PrecessedGeocentric, SkyCoord, get_sun
+from astropy.coordinates import AltAz, EarthLocation, HADec, PrecessedGeocentric, SkyCoord, get_sun
 from astropy.time import Time
 from astropy.utils import iers
 
@@ -24,6 +24,7 @@ from astropy.utils import iers
 BAND_RANGES = {"L": (856, 1712), "UHF": (544, 1088)}
 MEERKAT = EarthLocation.from_geodetic(21.44301 * u.deg, -30.71296 * u.deg, 1086.6 * u.m)
 SIDEREAL_RATE = 1.00273790935
+ELEVATION_LIMIT_DEG = 15.0
 ROLES = ("target", "gaincal", "bpcal", "polcal", "other")
 ROLE_TAGS = {
     "target": "target", "gaincal": "gaincal", "bpcal": "bpcal", "bandpass": "bpcal",
@@ -43,7 +44,7 @@ def band_name(value):
 def number(value):
     try:
         result = float(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
     return result if math.isfinite(result) and not isinstance(value, bool) else None
 
@@ -210,7 +211,7 @@ def _scan_records(epoch, targets, normalize):
 
 
 def prepare_epoch_scans(epochs, parse_position, normalize):
-    """Resolve the OPT log scans once for the solar audit and interactive report."""
+    """Resolve OPT log scans once for the elevation and solar audits and interactive report."""
     prepared = {}
     for epoch in epochs:
         targets = [{
@@ -219,6 +220,73 @@ def prepare_epoch_scans(epochs, parse_position, normalize):
         } for item in epoch["targets"]]
         prepared[epoch["file"]] = (targets, *_scan_records(epoch, targets, normalize))
     return prepared
+
+
+def _scans_with_coordinates(scans, targets):
+    return [scan for scan in scans if scan["start"] is not None and scan["target"] is not None
+            and targets[scan["target"]]["position"] is not None]
+
+
+def _scan_elevation_minima(origin, scans, targets):
+    """Check the endpoints and lower culmination of each fixed sky track."""
+    coords = SkyCoord([targets[scan["target"]]["position"] for scan in scans], unit="deg")
+    starts = np.array([scan["start"] for scan in scans])
+    ends = np.array([scan["end"] for scan in scans])
+    base_time = Time(origin)
+
+    # A fixed source can reach a lower elevation between the endpoints at HA=180 degrees.
+    first_frame = HADec(obstime=base_time + starts * u.s, location=MEERKAT)
+    hour_angles = coords.transform_to(first_frame).ha.deg
+    seconds_per_degree = 240 / SIDEREAL_RATE
+    transit = np.minimum(starts + (180 - hour_angles) % 360 * seconds_per_degree, ends)
+
+    # Correct the sidereal estimate using the topocentric hour angle at that time.
+    transit_frame = HADec(obstime=base_time + transit * u.s, location=MEERKAT)
+    transit_angles = coords.transform_to(transit_frame).ha.deg
+    correction = (360 - transit_angles) % 360 - 180
+    transit = np.clip(transit + correction * seconds_per_degree, starts, ends)
+    offsets = np.column_stack((starts, transit, ends))
+    frame = AltAz(obstime=base_time + offsets * u.s, location=MEERKAT)
+    altitudes = coords[:, None].transform_to(frame).alt.deg
+    minimum_indices = np.argmin(altitudes, axis=1)
+    rows = np.arange(len(scans))
+    return offsets[rows, minimum_indices], altitudes[rows, minimum_indices]
+
+
+def _utc_at_offset(origin, seconds):
+    return (origin + timedelta(seconds=float(seconds))).isoformat().replace("+00:00", "Z")
+
+
+def elevation_review(epochs, prepared):
+    """Audit each JSON horizon and the actual UTC tracks in its saved simulation."""
+    review = {}
+    for epoch in epochs:
+        horizon_configured = "horizon" in epoch
+        horizon = number(epoch.get("horizon"))
+        horizon_issue = None
+        if horizon is None:
+            horizon_issue = "Invalid JSON horizon" if horizon_configured else "Missing JSON horizon"
+        targets, scans, _, origin, _ = prepared[epoch["file"]]
+        checked_scans = _scans_with_coordinates(scans, targets)
+        result = {
+            "horizon": horizon, "horizon_issue": horizon_issue,
+            "horizon_differs": horizon_configured and horizon != ELEVATION_LIMIT_DEG,
+            "scan_count": len(scans), "checked_scan_count": len(checked_scans),
+            "lowest_elevation": None, "violations": [],
+        }
+        if checked_scans:
+            origin = origin.astimezone(timezone.utc)
+            offsets, minima = _scan_elevation_minima(origin, checked_scans, targets)
+            result["lowest_elevation"] = float(minima.min())
+            result["violations"] = [{
+                "name": scan["name"],
+                "start": _utc_at_offset(origin, scan["start"]),
+                "end": _utc_at_offset(origin, scan["end"]),
+                "minimum_utc": _utc_at_offset(origin, offset),
+                "minimum_elevation": float(minimum),
+            } for scan, offset, minimum in zip(checked_scans, offsets, minima) if minimum < ELEVATION_LIMIT_DEG]
+        review[epoch["file"]] = result
+    return review
 
 
 def _separation(a, b):
@@ -317,7 +385,7 @@ def _window(epoch, scans, targets, start, elapsed):
     """Sample possible start times at most five sidereal minutes apart."""
     low, high = _lst_hours(epoch["lst_start"]), _lst_hours(epoch["lst_start_end"])
     anchor = start or _utc(epoch["desired_start_time"])
-    minimum = number(epoch["horizon"])
+    minimum = number(epoch.get("horizon"))
     if minimum is None:
         minimum = number(epoch["obs_setup"].get("minimum_elevation_deg"))
     night = _enabled(epoch["obs_setup"].get("mandatory_night_obs"))
@@ -342,10 +410,7 @@ def _window(epoch, scans, targets, start, elapsed):
     edges = np.linspace(low, low + span, count + 1)
     centres = (edges[:-1] + edges[1:]) / 2
     result["wrap"] = high < low
-    complete = [
-        s for s in scans if s["start"] is not None and s["target"] is not None
-        and targets[s["target"]]["position"] is not None
-    ]
+    complete = _scans_with_coordinates(scans, targets)
     if minimum is None or not complete or not start:
         result["notes"].append("Elevation check requires the OPT horizon, simulated start and timed scan coordinates.")
     else:
@@ -637,9 +702,17 @@ def offline_ephemeris():
 
 
 def write_report(path, project, epochs, source_check, requested_seconds, config, parse_position, normalize,
-                 prepared=None, solar=None):
+                 prepared=None, solar=None, elevation=None):
     with offline_ephemeris() as notices:
+        if prepared is None:
+            prepared = prepare_epoch_scans(epochs, parse_position, normalize)
+        if elevation is None:
+            elevation = elevation_review(epochs, prepared)
         report = build_report_data(project, epochs, source_check, requested_seconds, config, parse_position, normalize, prepared)
+    report["elevation"] = {
+        "limit_deg": ELEVATION_LIMIT_DEG,
+        "epochs": [{"file": Path(epoch["file"]).name, **elevation[epoch["file"]]} for epoch in epochs],
+    }
     if solar is not None:
         report["solar"] = solar
     if any("polar motion" in str(notice.message) or "IERS" in str(notice.message) for notice in notices):

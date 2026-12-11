@@ -68,11 +68,22 @@ band-filtered RA–Dec map, start-LST windows, time budgets by block and band,
 a nominal L-band/UHF integration heatmap, gain-calibrator separation, and
 solar avoidance for saved scans and candidate dates.
 
-The RA–Dec **Pointing** dropdown lists each epoch JSON alongside **Overview**
-and the individual pointings. Select an epoch to see all its pointings,
-associations and available beam contours together. The band and scheduling
-block filters narrow the list. Marker toggles work in the overview and epoch
-views. Selecting an individual pointing shows its offsets and beam responses.
+With up to 10 epoch JSONs, the **Scan timeline** opens with a labeled row for
+each file on a shared elapsed-time axis. Use the **Scheduling block** dropdown
+to view one file at a time. With 11 or more files, the timeline opens on an
+individual block.
+
+With up to 10 epoch JSONs, the RA–Dec map opens with all pointings and available
+half-power contours in the selected band. **Zoom to selection** fits the map to
+those pointings and their associations. Clear it to include the full proposal
+catalogue in the view. With 11 or more files, the map opens in the standard
+**Overview**.
+
+The RA–Dec **Pointing** dropdown also lists epoch JSONs and individual pointings.
+Select an epoch to see its pointings, associations and available beam contours.
+The band and scheduling block filters narrow the list. Marker toggles work in
+the overview and epoch views. Selecting an individual pointing shows its offsets
+and beam responses.
 
 A dashed red line marks the 15° planning
 guideline in the separation plot. [MeerKAT calibrator selection](https://github.com/ska-sa/astrokat/wiki/MeerKAT-calibrator-selection#creating-a-catalogue)
@@ -119,6 +130,14 @@ positions against the OPT horizon. For night-only or sunrise/sunset
 constraints it uses the date in the simulation or requested UTC start and
 the Sun's geometric horizon. The report uses bundled IERS data offline and
 labels windows that rely on Earth-orientation predictions or estimates.
+
+### Elevation limit
+
+The audit flags each epoch JSON whose `horizon` differs from 15°. It also
+checks whether any completed track in the saved simulation dips below 15°
+at MeerKAT. Both summaries list the affected scans, their lowest elevation,
+and when it occurred in UTC. Scans with missing times or pointing coordinates
+are marked unverified.
 
 ### Solar avoidance
 

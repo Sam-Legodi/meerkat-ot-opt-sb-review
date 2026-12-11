@@ -41,7 +41,7 @@ th,td{padding:6px 9px;text-align:left;border-bottom:1px solid #e3eaf0}
 thead th{position:sticky;top:0;z-index:1;background:#edf3f8;color:#293e52}
 tbody tr:nth-child(even){background:#f8fbfd} td.num{text-align:right;white-space:nowrap}
 .empty{color:var(--muted);padding:12px}.unresolved{color:#76450d;background-image:repeating-linear-gradient(135deg,transparent 0 5px,#dfa65e4d 5px 7px)}
-.solar-violation{color:#9c172e;background:#fce8ed;font-weight:650}
+.solar-violation,.elevation-warning{color:#9c172e;background:#fce8ed;font-weight:650}
 details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 .tooltip{position:fixed;z-index:3;display:none;pointer-events:none;max-width:min(340px,90vw);padding:6px 9px;background:#142e43;color:#fff;
  border-radius:5px;font-size:.8rem;white-space:pre-line;box-shadow:0 2px 8px #122b4055}
@@ -57,7 +57,8 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 <nav class="sections" aria-label="Reviewer views"><div class="shell">
   <a href="#timeline">Scan timeline</a><a href="#pointings">RA–Dec pointings</a>
   <a href="#windows">Start-LST windows</a><a href="#budget">Time budget</a>
-  <a href="#coverage">Target integration</a><a href="#gain">Gain separation</a><a href="#solar">Solar avoidance</a>
+  <a href="#coverage">Target integration</a><a href="#gain">Gain separation</a>
+  <a href="#elevation">Elevation limit</a><a href="#solar">Solar avoidance</a>
 </div></nav>
 <main class="shell">
 <div class="kpis" id="kpis"></div>
@@ -134,6 +135,13 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
   <p class="status" id="gain-status"></p>
   <div id="gain-widest"></div>
 </section>
+<section id="elevation">
+  <h2>Elevation limit</h2>
+  <p class="status" id="elevation-status"></p>
+  <div id="elevation-epochs"></div>
+  <h3>Simulated scans below the limit</h3>
+  <div id="elevation-scans"></div>
+</section>
 <section id="solar">
   <h2>Solar avoidance</h2>
   <div class="controls">
@@ -161,6 +169,7 @@ details{margin:12px 0 0} summary{cursor:pointer;color:#204f73;font-weight:650}
 "use strict";
 const report = JSON.parse(document.getElementById("report-data").textContent);
 const $ = id => document.getElementById(id);
+const showAllEpochs = report.blocks.length <= 10;
 const colors = {
   target:"#16877a",gaincal:"#315f9b",bpcal:"#9b5a13",polcal:"#864f88",other:"#596b7e",remaining:"#b6c6d3",
   window:"#3477a8",elevation:"#c0701a",solar:"#ae3c60",sim:"#192c45"
@@ -294,44 +303,63 @@ function initSummary() {
 }
 
 function drawTimeline() {
-  const block = report.blocks[Number($("timeline-block").value)];
-  const timed = block.scans.filter(s => s.start != null);
-  const brackets = block.brackets;
+  const selection = $("timeline-block").value;
+  const combined = showAllEpochs && selection === "";
+  const blocks = combined ? bandBlocks("") : [report.blocks[Number(selection)]];
+  const rows = blocks.map(block=>({block,timed:block.scans.filter(scan=>scan.start != null)}));
+  const timed = rows.flatMap(row=>row.timed);
+  const scans = blocks.flatMap(block=>block.scans);
   legend("timeline-legend",roleOrder.slice(0,5).map(k => [labels[k],colors[k]]));
-  const origin = block.start_utc ? `Simulated start ${utc(block.start_utc,0)}.`
+  const origin = block => block.start_utc ? `Simulated start ${utc(block.start_utc,0)}.`
     : block.timeline_origin ? `Axis begins at first timed scan, ${utc(block.timeline_origin,0)}. Simulated start unavailable.` : "OPT scan timestamps unavailable.";
-  const unmatched = block.scans.filter(s => s.role === "target" && s.bracket_status).length;
-  set("timeline-status",`${origin} ${timed.length}/${block.scans.length} timed tracks. ${unmatched} science scans lack a same-calibrator bracket.`);
+  const unmatched = scans.filter(s => s.role === "target" && s.bracket_status).length;
+  const scope = combined ? `${blocks.length} epoch JSON${blocks.length === 1 ? "" : "s"}.` : origin(blocks[0]);
+  set("timeline-status",`${scope} ${timed.length}/${scans.length} timed tracks. ${unmatched} science scans lack a same-calibrator bracket.`);
 
-  if (!timed.length) emptyChart("timeline-chart","Timestamped completed tracks are required for the scan timeline.");
+  if (!timed.length && !combined) emptyChart("timeline-chart","Timestamped completed tracks are required for the scan timeline.");
   else {
-    const minimum = Math.min(0,...timed.map(s=>s.start))/60;
-    const maximum = Math.max(block.elapsed || 0,...timed.map(s=>s.end))/60;
-    const root = startChart("timeline-chart",194,"Scan timeline for " + block.file);
+    const minimum = timed.reduce((first,scan)=>Math.min(first,scan.start),0)/60;
+    const elapsed = Math.max(...blocks.map(block=>block.elapsed || 0));
+    const maximum = timed.reduce((last,scan)=>Math.max(last,scan.end),elapsed)/60;
+    const rowHeight = 132;
+    const bottom = combined ? rowHeight*rows.length : 145;
+    const root = startChart("timeline-chart",bottom+49,"Scan timeline for " + (combined ? "all epoch JSONs" : blocks[0].file));
     const x = scale(minimum,maximum,104,1012);
-    xGrid(root,x,ticks(minimum,maximum,9),18,145,"Elapsed minutes");
-    text(root,10,54,"Gain brackets",{class:"strong"});
-    text(root,10,104,"Tracks",{class:"strong"});
-    for (const [i,b] of brackets.entries()) {
-      const before = block.scans[b.before], after = block.scans[b.after];
-      if (before.start == null || after.start == null) continue;
-      const y = 43 + (i%2)*12;
-      const a = x(before.start/60), z = x(after.start/60);
-      const tip = `${b.gain} · ${minutes(b.cadence)} cadence\n${b.scans.map(i=>block.scans[i].name).join(", ")}`;
-      const g = svg(root,"g",{"data-tip":tip});
-      line(g,a,y,z,y,{stroke:colors.gaincal,"stroke-width":3});
-      mark(g,a,y,3.5,{fill:colors.gaincal}); mark(g,z,y,3.5,{fill:colors.gaincal});
-    }
-    for (const scan of timed) {
-      const bracket = scan.bracket == null ? scan.bracket_status : `${brackets[scan.bracket].gain} bracket, ${minutes(brackets[scan.bracket].cadence)} cadence`;
-      const tip = [scan.name,scan.roles.map(r=>labels[r]).join(" / ") || labels[scan.role],minutes(scan.duration),
-        utc(block.timeline_origin,scan.start) + " → " + utc(block.timeline_origin,scan.end),bracket].filter(Boolean).join("\n");
-      rect(root,x(scan.start/60),84,Math.max(.7,x(scan.end/60)-x(scan.start/60)),33,{fill:colors[scan.role],rx:2,"data-tip":tip});
+    if (timed.length) xGrid(root,x,ticks(minimum,maximum,9),18,bottom,
+      combined ? "Elapsed minutes from each epoch’s timeline origin" : "Elapsed minutes");
+    for (const [row,{block,timed:tracks}] of rows.entries()) {
+      const top = combined ? row*rowHeight : 0;
+      if (combined) {
+        rect(root,0,top+4,1040,26,{fill:"#edf3f8"});
+        text(root,10,top+22,block.file,{class:"strong","data-tip":origin(block)});
+      }
+      if (!tracks.length) {
+        text(root,10,top+73,"No timestamped completed tracks.");
+        continue;
+      }
+      text(root,10,top+54,"Gain brackets",{class:"strong"});
+      text(root,10,top+104,"Tracks",{class:"strong"});
+      for (const [i,b] of block.brackets.entries()) {
+        const before = block.scans[b.before], after = block.scans[b.after];
+        if (before.start == null || after.start == null) continue;
+        const y = top + 43 + (i%2)*12;
+        const a = x(before.start/60), z = x(after.start/60);
+        const tip = `${b.gain} · ${minutes(b.cadence)} cadence\n${b.scans.map(i=>block.scans[i].name).join(", ")}`;
+        const g = svg(root,"g",{"data-tip":tip});
+        line(g,a,y,z,y,{stroke:colors.gaincal,"stroke-width":3});
+        mark(g,a,y,3.5,{fill:colors.gaincal}); mark(g,z,y,3.5,{fill:colors.gaincal});
+      }
+      for (const scan of tracks) {
+        const bracket = scan.bracket == null ? scan.bracket_status : `${block.brackets[scan.bracket].gain} bracket, ${minutes(block.brackets[scan.bracket].cadence)} cadence`;
+        const tip = [scan.name,scan.roles.map(r=>labels[r]).join(" / ") || labels[scan.role],minutes(scan.duration),
+          utc(block.timeline_origin,scan.start) + " → " + utc(block.timeline_origin,scan.end),bracket].filter(Boolean).join("\n");
+        rect(root,x(scan.start/60),top+84,Math.max(.7,x(scan.end/60)-x(scan.start/60)),33,{fill:colors[scan.role],rx:2,"data-tip":tip});
+      }
     }
   }
-  table("brackets",["Gain calibrator","Science scans between brackets","First gain starts UTC","Next gain starts UTC","Cadence"],
-    brackets.map(b=>[b.gain,b.scans.map(i=>block.scans[i].name).join(", "),
-      utc(block.timeline_origin,block.scans[b.before].start),utc(block.timeline_origin,block.scans[b.after].start),minutes(b.cadence)]),
+  table("brackets",[...(combined ? ["Epoch JSON"] : []),"Gain calibrator","Science scans between brackets","First gain starts UTC","Next gain starts UTC","Cadence"],
+    blocks.flatMap(block=>block.brackets.map(b=>[...(combined ? [block.file] : []),b.gain,b.scans.map(i=>block.scans[i].name).join(", "),
+      utc(block.timeline_origin,block.scans[b.before].start),utc(block.timeline_origin,block.scans[b.after].start),minutes(b.cadence)])),
     "No same-calibrator brackets were resolved from the scan sequence.");
 }
 
@@ -414,7 +442,8 @@ function mapPointOptions() {
   const points = mapPoints().sort((a,b)=>a.name.localeCompare(b.name) || a.block-b.block);
   const epochOptions = epochs.map(block => html("option",block.file,{value:`epoch:${block.index}`}));
   const pointingOptions = points.map(p => html("option",`${p.name} · ${compactFile(report.blocks[p.block].file)}`,{value:p.i}));
-  select.replaceChildren(html("option","Overview",{value:""}));
+  const overviewLabel = showAllEpochs ? (blockFilter ? "Selected epoch overview" : "All epochs in band") : "Overview";
+  select.replaceChildren(html("option",overviewLabel,{value:""}));
   for (const [label,items] of [["Epoch JSONs",epochOptions],["Individual pointings",pointingOptions]]) {
     if (!items.length) continue;
     const group = html("optgroup",null,{label});
@@ -426,7 +455,7 @@ function mapPointOptions() {
 function raOrigin(positions) {
   const ras = [...new Set(positions.map(p=>mod(p[0],360)))].sort((a,b)=>a-b);
   const gaps = ras.map((p,i)=>(ras[i+1] ?? (ras[0]+360))-p);
-  const i = gaps.indexOf(Math.max(...gaps));
+  const i = gaps.reduce((largest,gap,index)=>gap > gaps[largest] ? index : largest,0);
   return mod(ras[i] + gaps[i]/2 + 180,360);
 }
 function beamRing(position,radius) {
@@ -451,24 +480,31 @@ function beamPath(ring,project) {
 }
 function drawMap() {
   const selected = $("map-point").value;
+  const combined = showAllEpochs && selected === "";
   const epoch = selected.startsWith("epoch:") ? report.blocks[Number(selected.slice("epoch:".length))] : null;
   const focus = selected && !epoch ? report.pointings[Number(selected)] : null;
   const points = epoch ? mapPoints().filter(p=>p.block === epoch.index) : mapPoints();
   const positioned = points.filter(p=>p.position);
   const catalogue = report.catalogue.filter(s=>s.position);
   const block = focus ? report.blocks[focus.block] : epoch;
-  const contourPoints = focus?.position ? [focus] : epoch ? positioned : [];
-  const contours = contourPoints.flatMap(point=>block.beam_radii.map((radius,i)=>({
-    name:point.name,radius,i,ring:beamRing(point.position,radius)
-  })));
+  const contourPoints = focus?.position ? [focus] : epoch || combined ? positioned : [];
+  const contours = contourPoints.flatMap(point=>{
+    const owner = report.blocks[point.block];
+    return owner.beam_radii.map((radius,i)=>({
+      name:point.name,file:owner.file,frequency:owner.frequencies[i],radius,i,ring:beamRing(point.position,radius)
+    }));
+  });
+  const frequencyLabels = ["Min","Mid","Max"];
   const frequencyColors = ["#61549d","#8b486e","#9f521c"];
   const shown = kind => Boolean(focus) || overviewMarkers.has(kind);
   $("map-marker-controls").hidden = Boolean(focus);
-  $("map-legend").hidden = !block;
+  $("map-legend").hidden = !block && !contours.length;
   const associations = focus ? focus.links : overviewAssociations(points);
   if (block) {
-    const frequencies = block.frequencies.map((f,i)=>[`${["Min","Mid","Max"][i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]);
+    const frequencies = block.frequencies.map((f,i)=>[`${frequencyLabels[i]} ${fmt(f, f%1===0 ? 0 : 2)} MHz`,frequencyColors[i]]);
     legend("map-legend",frequencies);
+  } else if (contours.length) {
+    legend("map-legend",frequencyLabels.map((label,i)=>[`${label} frequency`,frequencyColors[i]]));
   }
   if (focus) {
     const kinds = new Set(["catalogue","point",...focus.links.map(link=>link.kind)]);
@@ -493,13 +529,15 @@ function drawMap() {
   else {
     const zoom = $("map-zoom").checked;
     const positions = positioned.map(p=>p.position);
-    if (epoch && zoom && positions.length) {
+    if ((epoch || combined) && zoom && positions.length) {
       for (const link of associations) {
         const position = report.catalogue[link.source].position;
         if (position) positions.push(position);
       }
       for (const contour of contours) if (contour.i === 0) positions.push(...contour.ring);
-    } else positions.push(...catalogue.map(s=>s.position));
+    } else {
+      for (const source of catalogue) positions.push(source.position);
+    }
     const centre = focus?.position?.[0] ?? raOrigin(positions);
     const wrap = r => mod(r-centre+180,360)-180;
     let ras = positions.map(p=>wrap(p[0])), decs = positions.map(p=>p[1]);
@@ -513,10 +551,19 @@ function drawMap() {
         if (pos) {ras.push(wrap(pos[0])); decs.push(pos[1]);}
       }
     }
-    const xPad = Math.max(.025, (Math.max(...ras)-Math.min(...ras))*.055);
-    const yPad = Math.max(.025, (Math.max(...decs)-Math.min(...decs))*.055);
-    const lo = Math.max(-180,Math.min(...ras)-xPad), hi = Math.min(180,Math.max(...ras)+xPad);
-    const bottom = Math.max(-90,Math.min(...decs)-yPad), top = Math.min(90,Math.max(...decs)+yPad);
+    let minRa = Infinity, maxRa = -Infinity, minDec = Infinity, maxDec = -Infinity;
+    for (const ra of ras) {
+      minRa = Math.min(minRa,ra);
+      maxRa = Math.max(maxRa,ra);
+    }
+    for (const dec of decs) {
+      minDec = Math.min(minDec,dec);
+      maxDec = Math.max(maxDec,dec);
+    }
+    const xPad = Math.max(.025,(maxRa-minRa)*.055);
+    const yPad = Math.max(.025,(maxDec-minDec)*.055);
+    const lo = Math.max(-180,minRa-xPad), hi = Math.min(180,maxRa+xPad);
+    const bottom = Math.max(-90,minDec-yPad), top = Math.min(90,maxDec+yPad);
     const root = startChart("map-chart",462,`Right ascension and declination for ${epoch?.file ?? $("map-band").value}`);
     const x = scale(lo,hi,1007,64), y = scale(bottom,top,414,20);
     xGrid(root,x,ticks(lo,hi,8),20,414,"Right ascension (hours)",value=>clock(mod(value+centre,360)/15));
@@ -535,11 +582,12 @@ function drawMap() {
         opacity:.72,"data-marker-group":"catalogue","data-tip":labelsForSource(source)
       });
     }
-    for (const {name,radius,i,ring} of contours) {
-      svg(area,"path",{d:beamPath(ring,project),stroke:frequencyColors[i],"stroke-width":epoch ? 1.3 : 1.7,
-        opacity:epoch ? .72 : 1,"stroke-dasharray":["","7 3","2 2"][i],fill:"none",
-        "data-beam-frequency-mhz":block.frequencies[i],
-        "data-tip":`${name}\n${["Min","Mid","Max"][i]} ${block.frequencies[i]} MHz · 50% power · ${fmt(radius*60,2)}′ radius`});
+    for (const {name,file,frequency,radius,i,ring} of contours) {
+      const caption = combined ? `${name}\n${file}` : name;
+      svg(area,"path",{d:beamPath(ring,project),stroke:frequencyColors[i],"stroke-width":focus ? 1.7 : 1.3,
+        opacity:focus ? 1 : .72,"stroke-dasharray":["","7 3","2 2"][i],fill:"none",
+        "data-beam-frequency-mhz":frequency,
+        "data-tip":`${caption}\n${frequencyLabels[i]} ${frequency} MHz · 50% power · ${fmt(radius*60,2)}′ radius`});
     }
     if (focus?.position) {
       const [sx,sy] = project(focus.position);
@@ -938,6 +986,26 @@ function drawSolarForecast(epoch, avoid, preferred) {
     ]),"No eligible seven-day window in this date range.");
 }
 
+function drawElevation() {
+  const {limit_deg: limit, epochs} = report.elevation;
+  const warning = text => ({text,attrs:{class:"elevation-warning"}});
+  set("elevation-status",`The standard JSON horizon and simulated scan elevation limit are both ${limit}°. Scans without usable tracking timestamps or pointing coordinates are unverified.`);
+  table("elevation-epochs",["Epoch JSON","JSON horizon","Scans checked","Scans below limit","Lowest elevation (°)"],epochs.map(epoch=>{
+    const horizon = epoch.horizon_issue || `${epoch.horizon}°`;
+    const violations = epoch.violations.length;
+    return [
+      epoch.file,epoch.horizon_differs ? warning(`${horizon} · Flagged (expected ${limit}°)`) : horizon,
+      `${epoch.checked_scan_count} of ${epoch.scan_count}`,
+      violations ? warning(violations) : epoch.checked_scan_count ? 0 : "Unverified",
+      fmt(epoch.lowest_elevation,3)
+    ];
+  }));
+  table("elevation-scans",["Epoch JSON","Scan","Scan start UTC","Scan end UTC","Minimum UTC","Minimum elevation (°)"],
+    epochs.flatMap(epoch=>epoch.violations.map(scan=>[
+      epoch.file,scan.name,utc(scan.start,0),utc(scan.end,0),utc(scan.minimum_utc,0),warning(fmt(scan.minimum_elevation,3))
+    ])),"No below-limit scans were detected among the verified tracks.");
+}
+
 function drawSolar() {
   const epoch = report.solar?.epochs[Number($("solar-block").value)];
   if (!epoch) {
@@ -990,7 +1058,7 @@ function refreshWindows() {
 function listen(id,event,handler) { $(id).addEventListener(event,handler); }
 
 initSummary();
-blockOptions("timeline-block");
+options("timeline-block",[...(showAllEpochs ? [["","All epoch JSONs"]] : []),...bandBlocks("").map(b=>[b.index,b.file])]);
 bandOptions("map-band",false);
 for (const id of ["window-band","budget-band","gain-band"]) bandOptions(id);
 drawTimeline();
@@ -1000,6 +1068,7 @@ refreshWindows();
 drawBudget();
 drawCoverage();
 drawGain();
+drawElevation();
 blockOptions("solar-block");
 drawSolar();
 listen("timeline-block","change",drawTimeline);

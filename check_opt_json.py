@@ -405,13 +405,42 @@ def _print_quality_check_summary(label: str, failed_epochs: Sequence[str]) -> No
         print(line)
 
 
+def _print_elevation_summary(review, limit):
+    """Print the JSON settings and saved-simulation elevation findings."""
+    print("\n## Elevation limit\n")
+    print(f"The standard JSON `horizon` and simulated scan elevation limit are both {limit:g}°. "
+          "Scans without usable tracking timestamps or pointing coordinates are unverified.\n")
+    print("| Epoch JSON | JSON horizon | Scans checked | Scans below limit | Lowest elevation (°) |")
+    print("|---|---|---:|---:|---:|")
+    violations = []
+    for path, epoch in review.items():
+        name = Path(path).name.replace("|", r"\|")
+        horizon = epoch["horizon_issue"] or f"{epoch['horizon']}°"
+        if epoch["horizon_differs"]:
+            horizon += f" **Flagged (expected {limit:g}°)**"
+        checked = epoch["checked_scan_count"]
+        minimum = f"{epoch['lowest_elevation']:.3f}" if checked else "Unavailable"
+        below = len(epoch["violations"]) if checked else "Unverified"
+        print(f"| {name} | {horizon} | {checked} of {epoch['scan_count']} | {below} | {minimum} |")
+        violations.extend((name, scan) for scan in epoch["violations"])
+
+    if violations:
+        print(f"\n### Simulated scans below {limit:g}°\n")
+        print("| Epoch JSON | Scan | Scan start UTC | Scan end UTC | Minimum UTC | Minimum elevation (°) |")
+        print("|---|---|---|---|---|---:|")
+        for epoch, scan in violations:
+            name = scan["name"].replace("|", r"\|")
+            print(f"| {epoch} | {name} | {scan['start']} | {scan['end']} | "
+                  f"{scan['minimum_utc']} | {scan['minimum_elevation']:.3f} |")
+
+
 def _load_epoch_json(path: str) -> dict:
     """Load an epoch JSON file and extract the simulation log and target list."""
     with open(path, "r") as handle:
         data = json.load(handle)
     last_sim = data.get("last_simulation") or ""
     blocks = data.get("blocks") or []
-    return {
+    epoch = {
         "file": path,
         "proposal_id": data.get("proposal_id"),
         "simulation_lines": str(last_sim).splitlines(),
@@ -423,9 +452,11 @@ def _load_epoch_json(path: str) -> dict:
         "lst_start_end": data.get("lst_start_end"),
         "observation_type": data.get("observation_type"),
         "desired_start_time": data.get("desired_start_time"),
-        "horizon": data.get("horizon"),
         "allocated_time_seconds": data.get("allocated_time_seconds"),
     }
+    if "horizon" in data:
+        epoch["horizon"] = data["horizon"]
+    return epoch
 
 
 def _infer_column(columns: Sequence[str], keyword: str) -> str:
@@ -1632,20 +1663,23 @@ def GetProjDuration(
             print("\nEpoch science targets requiring match review: 0")
 
     from opt_review_plots import (
-        MEERKAT, SIDEREAL_RATE, _lst_hours, band_name, offline_ephemeris, prepare_epoch_scans, write_report,
+        ELEVATION_LIMIT_DEG, MEERKAT, SIDEREAL_RATE, _lst_hours, band_name, elevation_review,
+        offline_ephemeris, prepare_epoch_scans, write_report,
     )
     from opt_solar_review import print_solar_summary, solar_review
 
     prepared = prepare_epoch_scans(epoch_data, _skycoord, _canonical_name)
     with offline_ephemeris():
+        elevation = elevation_review(epoch_data, prepared)
         solar = solar_review(epoch_data, prepared, solar_dates, MEERKAT, band_name, _lst_hours, SIDEREAL_RATE)
+    _print_elevation_summary(elevation, ELEVATION_LIMIT_DEG)
     print_solar_summary(solar)
 
     if plot_path:
         write_report(
             Path(plot_path), proj_description, epoch_data, source_check_result,
             requested_seconds, plot_config or {}, _skycoord, _canonical_name,
-            prepared=prepared, solar=solar,
+            prepared=prepared, solar=solar, elevation=elevation,
         )
         print(f"\n[Open the interactive reviewer report]({Path(plot_path).name})")
 

@@ -10,11 +10,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from astropy import units as u
+from astropy.coordinates import AltAz, HADec, SkyCoord
 from astropy.time import Time
 from astropy.utils import iers
 
 from check_opt_json import _canonical_name, _load_epoch_json, _skycoord
-from opt_review_plots import MEERKAT, SIDEREAL_RATE, _brackets, _scan_records, write_report
+from opt_review_plots import (
+    MEERKAT, SIDEREAL_RATE, _brackets, _scan_records, elevation_review, offline_ephemeris, write_report,
+)
 from opt_solar_review import _saved_scans, _scan_minima, _utc_intervals
 
 
@@ -49,13 +53,13 @@ class ReportTests(unittest.TestCase):
                 ["Single", "04:00:00", "-35:00:00", "C"],
             ])
 
-    def epoch(self, filename, band, *, simulation_date="2024-03-20", **group_fields):
+    def epoch(self, filename, band, *, simulation_date="2024-03-20", horizon=15, **group_fields):
         path = self.folder / filename
         path.write_text(json.dumps({
             "proposal_id": "Test proposal",
             "lst_start": "23:30",
             "lst_start_end": "01:30",
-            "horizon": 15,
+            "horizon": horizon,
             "obs_setup": {"mandatory_night_obs": True},
             "instrument": {"band": band},
             "blocks": [{"targets": [
@@ -79,15 +83,19 @@ class ReportTests(unittest.TestCase):
 
     def test_opt_in_and_band_specific_membership(self):
         l_band = self.epoch("l.json", "l", member_source_ids=["A", "B"])
-        repeated_l_band = self.epoch("l-second.json", "l")
-        uhf = self.epoch("uhf.json", "u", simulation_date="2024-03-27")
+        repeated_l_band = self.epoch("l-second.json", "l", horizon=12)
+        uhf = self.epoch("uhf.json", "u", simulation_date="2024-03-27", horizon=20)
         common = ["--epoch-json", l_band, repeated_l_band, uhf]
         date_range = ("--solar-date-range", "2025-02-01", "2025-02-08")
         report = self.folder / "OPT_SBsummary.html"
         markdown = self.folder / "OPT_SBsummary.md"
         self.run_audit(*common, *date_range)
         self.assertFalse(report.exists())
-        self.assertNotIn("OPT_SBsummary.html", markdown.read_text())
+        summary = markdown.read_text()
+        self.assertNotIn("OPT_SBsummary.html", summary)
+        self.assertIn("## Elevation limit", summary)
+        self.assertIn("| l-second.json | 12.0° **Flagged (expected 15°)** | 4 of 4 |", summary)
+        self.assertIn("| uhf.json | 20.0° **Flagged (expected 15°)** | 4 of 4 |", summary)
 
         config = self.folder / "config.json"
         config.write_text(json.dumps({"allocation_hours": {"blocks": {"uhf.json": 0.25}}}))
@@ -95,6 +103,12 @@ class ReportTests(unittest.TestCase):
         self.assertIn("(OPT_SBsummary.html)", markdown.read_text())
         data = self.report_data(report)
 
+        elevation = {entry["file"]: entry for entry in data["elevation"]["epochs"]}
+        self.assertEqual(data["elevation"]["limit_deg"], 15)
+        self.assertTrue(elevation["l-second.json"]["horizon_differs"])
+        self.assertTrue(elevation["uhf.json"]["horizon_differs"])
+        self.assertFalse(elevation["l.json"]["horizon_differs"])
+        self.assertEqual(elevation["l-second.json"]["violations"], elevation["l.json"]["violations"])
         self.assertEqual(data["science_seconds"], 480)
         self.assertEqual(data["elapsed_seconds"], 645)
         solar = data["solar"]["epochs"]
@@ -283,6 +297,55 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(intervals[0][1], 3600 / SIDEREAL_RATE)
         self.assertAlmostEqual(intervals[1][0], 23 * 3600 / SIDEREAL_RATE)
         self.assertLess(intervals[1][1], 86400)
+
+
+class ElevationTests(unittest.TestCase):
+    def test_saved_scan_dips_below_limit_between_coarse_samples(self):
+        start = Time(datetime(2025, 2, 1, tzinfo=timezone.utc))
+        epoch = {"file": "low.json", "horizon": 10, "simulation_lines": [
+            "2025-02-01 02:20:00+02:00 - Tracked Source for 1200 seconds",
+            "2025-02-01 02:22:00 - Tracked Source for 120 seconds",
+        ]}
+        with offline_ephemeris():
+            transit = HADec(obstime=start + 300 * u.s, location=MEERKAT)
+            declination = -90 - 15 - MEERKAT.lat.deg + 0.001
+            coord = SkyCoord(180 * u.deg, declination * u.deg, frame=transit).icrs
+            coarse = AltAz(obstime=start + [0, 600, 1200] * u.s, location=MEERKAT)
+            self.assertTrue(np.all(coord.transform_to(coarse).alt.deg > 15))
+
+            targets = [{"name": "Source", "position": [coord.ra.deg, coord.dec.deg], "roles": ["target"]}]
+            prepared = {epoch["file"]: (targets, *_scan_records(epoch, targets, str.lower))}
+            result = elevation_review([epoch], prepared)[epoch["file"]]
+
+        self.assertTrue(result["horizon_differs"])
+        self.assertEqual(result["scan_count"], 2)
+        self.assertEqual(result["checked_scan_count"], 1)
+        [violation] = result["violations"]
+        self.assertEqual(violation["name"], "Source")
+        self.assertEqual(violation["start"], "2025-02-01T00:00:00Z")
+        self.assertEqual(violation["end"], "2025-02-01T00:20:00Z")
+        self.assertAlmostEqual((Time(violation["minimum_utc"]) - start).sec, 300, delta=0.01)
+        self.assertAlmostEqual(violation["minimum_elevation"], 14.999, places=3)
+
+    def test_horizon_settings_are_audited_without_a_simulation(self):
+        for settings, expected, differs, issue in [
+            ({"horizon": 15}, 15, False, None),
+            ({"horizon": "15.0"}, 15, False, None),
+            ({"horizon": 20}, 20, True, None),
+            ({"horizon": 12}, 12, True, None),
+            ({}, None, False, "Missing JSON horizon"),
+            ({"horizon": None}, None, True, "Invalid JSON horizon"),
+            ({"horizon": float("nan")}, None, True, "Invalid JSON horizon"),
+            ({"horizon": "invalid"}, None, True, "Invalid JSON horizon"),
+        ]:
+            with self.subTest(settings=settings):
+                epoch = {"file": "empty.json", **settings}
+                result = elevation_review([epoch], {"empty.json": ([], [], None, None, None)})["empty.json"]
+                self.assertEqual(result["horizon"], expected)
+                self.assertEqual(result["horizon_differs"], differs)
+                self.assertEqual(result["checked_scan_count"], 0)
+                self.assertEqual(result["violations"], [])
+                self.assertEqual(result["horizon_issue"], issue)
 
 
 if __name__ == "__main__":
